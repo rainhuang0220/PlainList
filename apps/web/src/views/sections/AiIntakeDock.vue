@@ -36,7 +36,7 @@
               <div id="intake-title" class="ai-intake-title">{{ t('intake.title', '说人话，我来排今天') }}</div>
               <div class="ai-intake-subtitle">{{ t('intake.subtitle', '说说今天想做的事，整理成清单后可以逐条修改，再一次加入。') }}</div>
             </div>
-            <button class="ai-intake-close" :title="t('intake.close', '关闭')" @click="closePanel">×</button>
+            <button class="ai-intake-close" :title="t('intake.close', '关闭')" :aria-label="t('intake.close', '关闭')" @click="closePanel">×</button>
           </div>
 
           <div class="ai-intake-input-shell" :class="{ focused: textareaFocused, busy: intake.loading }">
@@ -1277,6 +1277,35 @@ onUnmounted(() => {
   .pl-short-viewport .ai-intake-actions { order: -1; flex-direction: row; align-items: center; gap: 4px; }
   .pl-short-viewport .ai-intake-status { flex-basis: 6em; }
   .pl-short-viewport .ai-intake-buttons { flex: 1 1 228px; }
+
+  /* Landscape IMEs can leave less than 100px, even when the layout
+     viewport itself stays tall. Keep the same editor and actions in one row. */
+  @media (min-width: 520px) {
+    .pl-short-viewport .ai-intake-panel {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto 44px;
+      align-content: start;
+      align-items: center;
+      column-gap: 12px;
+    }
+    .pl-short-viewport .ai-intake-panel > * { grid-column: 1 / -1; }
+    .pl-short-viewport .ai-intake-headline { display: none; }
+    .pl-short-viewport .ai-intake-head { grid-area: 1 / 3; }
+    .pl-short-viewport .ai-intake-close { margin: 0; }
+    .pl-short-viewport .ai-intake-input-shell {
+      grid-area: 1 / 1;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding-inline: 8px;
+    }
+    .pl-short-viewport .ai-intake-input { min-width: 0; resize: none; }
+    .pl-short-viewport .ai-intake-counter { white-space: nowrap; }
+    .pl-short-viewport .ai-intake-actions { display: contents; }
+    .pl-short-viewport .ai-intake-buttons { grid-area: 1 / 2; flex-wrap: nowrap; gap: 12px; }
+    .pl-short-viewport .ai-intake-submit { flex: auto; }
+    .pl-short-viewport .ai-intake-status { grid-column: 1 / -1; order: -1; }
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .ai-intake-panel, .ai-intake-panel *, .ai-intake-trigger * {

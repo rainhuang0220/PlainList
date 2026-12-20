@@ -1,7 +1,13 @@
 import { LocalNotifications } from '@capacitor/local-notifications';
+import { isAndroid } from '../platform';
 import { buildReminderSchedules } from './planReminders';
 import type { NotificationScheduler, PermissionResult, ReminderPlanLike } from './types';
 
+// Keep a matching Android alarm through a delayed dispatch, including midnight.
+// Never recreate an expired alarm. Drop abandoned native entries after a day.
+const ANDROID_PENDING_GRACE_MS = 24 * 60 * 60 * 1000;
+// Native replacement cancels the old alarm before rejecting a past timestamp.
+const ANDROID_REPLACEMENT_MARGIN_MS = 5_000;
 const reminderGroup = (userId: number) => 'plainlist.reminders.' + userId;
 
 // The native dialog can outlive a JS timeout. Keep its result available to
@@ -46,9 +52,12 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 }
 
 async function reconcile(userId: number, plans: ReminderPlanLike[], revision?: number) {
-  const desired = new Map(buildReminderSchedules(plans).map(item => [item.id, item]));
+  const android = isAndroid();
+  const cutoff = new Date(Date.now() - (android ? ANDROID_PENDING_GRACE_MS : 0));
+  const desired = new Map(buildReminderSchedules(plans, cutoff).map(item => [item.id, item]));
   const pending = await withTimeout(LocalNotifications.getPending(), 4000, 'getPending');
   const cancel: { id: number }[] = [];
+  const upgrades = new Set<number>();
   for (const { id, extra, body } of pending.notifications) {
     // Older PlainList notifications have a planId but no account. Retire
     // those once, without cancelling unrelated notifications on this device.
@@ -60,16 +69,26 @@ async function reconcile(userId: number, plans: ReminderPlanLike[], revision?: n
     const item = desired.get(id);
     if (item && extra.userId === userId && extra.group === reminderGroup(userId)
       && item.at.getTime() === extra.at && item.body === body) {
-      desired.delete(id);
+      // The plugin replaces a future non-wakeup alarm by ID. Once due,
+      // cancelling it can also remove the just-posted notification.
+      if (!android || extra.allowWhileIdle === true) desired.delete(id);
+      else upgrades.add(id);
     } else cancel.push({ id });
   }
   if (revision != null && revision !== version) return;
   if (cancel.length) await LocalNotifications.cancel({ notifications: cancel });
   if (!desired.size || revision !== version) return;
   const group = reminderGroup(userId);
+  const now = Date.now();
+  const future = [...desired.values()].filter(({ id, at }) =>
+    at.getTime() > now + (upgrades.has(id) ? ANDROID_REPLACEMENT_MARGIN_MS : 0));
+  if (!future.length) return;
+  // Android getPending() omits schedule.allowWhileIdle, but preserves extra.
+  const wakeup = android ? { allowWhileIdle: true } : {};
   await LocalNotifications.schedule({
-    notifications: [...desired.values()].map(({ id, title, body, at, planId }) => ({
-      id, title, body, group, schedule: { at }, extra: { userId, planId, group, at: at.getTime() },
+    notifications: future.map(({ id, title, body, at, planId }) => ({
+      id, title, body, group, schedule: { at, ...wakeup },
+      extra: { userId, planId, group, at: at.getTime(), ...wakeup },
     })),
   });
 }

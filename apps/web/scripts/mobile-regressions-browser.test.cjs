@@ -36,6 +36,67 @@ test('layout resize before keyboard show, rotation, hide and reopen keep the int
   assert.ok((await p.locator('.ai-intake-panel').boundingBox()).height >= 185);
 });
 
+test('landscape Android intake fits the editor and actions above a tall keyboard without scrolling', async t => {
+  const parsed = [];
+  const p = await setup(t, (name, request) => {
+    if (name === '/ai-intake') {
+      parsed.push(request.postDataJSON().text);
+      return { json: { source: 'ai', items: [{ type: 'todo', time: '20:00', name: '阅读' }] } };
+    }
+  }, android);
+  await p.emulateMedia({ reducedMotion: 'reduce' });
+  await p.locator('.ai-intake-trigger').tap();
+  const panel = p.locator('.ai-intake-panel');
+  const input = panel.locator('.ai-intake-input');
+  await input.fill('今晚阅读');
+  await p.setViewportSize({ width: 764, height: 93 });
+  await p.waitForFunction(() => document.documentElement.style.getPropertyValue('--pl-visible-height') === '93px');
+
+  // Locator taps may scroll an off-screen button into view. Check all targets
+  // before tapping and use the screen coordinates available to the user.
+  async function checkControls() {
+    const targets = {};
+    for (const name of ['input', 'submit', 'clear', 'close', 'counter']) {
+      const el = panel.locator('.ai-intake-' + name);
+      const box = await el.boundingBox();
+      assert.ok(box && box.y >= 0 && box.y + box.height <= 93 && box.x >= 0 && box.x + box.width <= 764,
+        name + ' outside visible viewport: ' + JSON.stringify(box));
+      if (name === 'counter') continue;
+      assert.ok(box.width >= 44 && box.height >= 44, name + ' target too small');
+      const center = [box.x + box.width / 2, box.y + box.height / 2];
+      assert.ok(await el.evaluate((node, point) => node.contains(document.elementFromPoint(...point)), center), name);
+      targets[name] = center;
+    }
+    return targets;
+  }
+  assert.equal(await panel.locator('.ai-intake-counter').textContent(), '4/2000');
+  // Resize may precede the keyboard callback, or be the only signal.
+  await checkControls();
+  await p.evaluate(() => window.fire('keyboardDidShow', { keyboardHeight: 267 }));
+  await p.locator('html.pl-editing').waitFor();
+  const targets = await checkControls();
+  await p.touchscreen.tap(...targets.submit);
+  await panel.locator('.ai-intake-card-name').waitFor({ state: 'attached' });
+  assert.deepEqual(parsed, ['今晚阅读']);
+  await p.touchscreen.tap(...(await checkControls()).clear);
+  assert.equal(await input.inputValue(), '');
+  await panel.locator('.ai-intake-card-name').waitFor({ state: 'detached' });
+
+  await p.evaluate(() => window.fire('keyboardDidHide'));
+  await p.setViewportSize({ width: 764, height: 360 });
+  await panel.locator('.ai-intake-subtitle').waitFor();
+  await input.fill('明早散步');
+  await p.evaluate(() => {
+    document.documentElement.style.setProperty('--safe-top', '24px');
+    document.documentElement.style.setProperty('--safe-left', '40px');
+    window.fire('keyboardDidShow', { keyboardHeight: 267 });
+  });
+  await p.waitForFunction(() => document.documentElement.style.getPropertyValue('--pl-keyboard-inset') === '267px');
+  await p.touchscreen.tap(...(await checkControls()).close);
+  await panel.waitFor({ state: 'detached' });
+  assert.deepEqual(parsed, ['今晚阅读']);
+});
+
 test('Android back while A is saving leaves the new duration for B intact', async t => {
   const writes = [];
   let release;

@@ -21,11 +21,21 @@ test('Android coalesces resume, reloads account and remote tasks, preserves offl
     const bridge = window.Capacitor;
     const call = bridge.nativePromise;
     window.scheduled = [];
+    window.reminderReads = 0;
+    window.reminderWrites = 0;
     bridge.nativePromise = async (plugin, method, args) => {
       if (plugin === 'Preferences' && method === 'get' && args.key === 'plainlist.reminders.5') return { value: 'on' };
       if (method === 'checkPermissions') return { display: 'granted' };
-      if (method === 'getPending') return { notifications: window.scheduled };
-      if (method === 'schedule') window.scheduled.push(...args.notifications);
+      if (method === 'getPending') {
+        window.reminderReads++;
+        // The Android bridge only round-trips custom fields in extra.
+        return { notifications: window.scheduled.map(({ id, body, extra }) => ({ id, body, extra })) };
+      }
+      if (method === 'schedule') {
+        window.reminderWrites++;
+        const merged = new Map([...window.scheduled, ...args.notifications].map(item => [item.id, item]));
+        window.scheduled = [...merged.values()];
+      }
       if (method === 'cancel') window.scheduled = window.scheduled.filter(n => !args.notifications.some(k => n.id === k.id));
       return call(plugin, method, args);
     };
@@ -44,6 +54,12 @@ test('Android coalesces resume, reloads account and remote tasks, preserves offl
   tasks = [{ ...todo, time: '22:45' }];
   await p.evaluate(wake);
   await p.waitForFunction(() => window.scheduled.some(n => new Date(n.schedule.at).getUTCMinutes() === 45));
+  const previousReads = await p.evaluate(() => window.reminderReads);
+  await p.clock.setFixedTime(new Date('2026-12-20T22:45:33+08:00'));
+  await p.evaluate(wake);
+  await p.waitForFunction(n => window.reminderReads > n, previousReads);
+  assert.deepEqual(await p.evaluate(() => window.scheduled.map(n => [n.id, n.schedule.allowWhileIdle])), [[100207, true]]);
+  assert.equal(await p.evaluate(() => window.reminderWrites), 2);
   offline = true;
   await p.evaluate(wake);
   await p.locator('.sync-warning').waitFor();
