@@ -32,6 +32,13 @@ test('weekly retry, monthly eligibility, sync event and foreground recovery agre
   assert.equal(await p.locator('#s4 .td-pct').textContent(), '100%');
   assert.equal(await p.locator('#s4 .tsumm-val').nth(1).textContent(), '1/1');
   await p.locator('a[href="#s5"]').click();
+  // Smooth scrolling can briefly unmount the off-screen heatmap between
+  // navigation and arrival. Wait for the calendar to enter the viewport.
+  await p.waitForFunction(() => {
+    const calendar = document.getElementById('s5')?.getBoundingClientRect();
+    return calendar && calendar.top < innerHeight && calendar.bottom > 0 &&
+      document.querySelector('a[href="#s5"].active') !== null;
+  });
   await p.locator('#s5 .heatmap-cells .hm-cell').first().waitFor();
   assert.equal(await p.locator('#s5 .heatmap-cells .hm-cell').count(), 53);
   await p.clock.setFixedTime(new Date('2026-12-21T00:01:00+08:00'));

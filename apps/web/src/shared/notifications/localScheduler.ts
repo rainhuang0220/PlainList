@@ -1,10 +1,10 @@
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { isAndroid } from '../platform';
 import { buildReminderSchedules } from './planReminders';
-import type { NotificationScheduler, PermissionResult, ReminderPlanLike } from './types';
+import type { NotificationScheduler, PermissionResult, ReminderPlanLike, ReminderScheduleItem } from './types';
 
 // Keep a matching Android alarm through a delayed dispatch, including midnight.
-// Never recreate an expired alarm. Drop abandoned native entries after a day.
+// Only a still-pending native entry can qualify for foreground recovery.
 const ANDROID_PENDING_GRACE_MS = 24 * 60 * 60 * 1000;
 // Native replacement cancels the old alarm before rejecting a past timestamp.
 const ANDROID_REPLACEMENT_MARGIN_MS = 5_000;
@@ -51,6 +51,53 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
+const inForeground = () => typeof document !== 'undefined' && document.visibilityState === 'visible';
+let recoveryTimer: number | undefined;
+
+function nextRevision() {
+  if (recoveryTimer != null) window.clearTimeout(recoveryTimer);
+  recoveryTimer = undefined;
+  return ++version;
+}
+
+// Some Android builds freeze the app and remove its alarm while keeping
+// Capacitor's pending entry. Give the receiver time to run after resume, then
+// recheck both native lists. Never infer a missed alarm from plan time alone.
+function recoverOnResume(userId: number, overdue: ReminderScheduleItem[], revision: number) {
+  if (!overdue.length || !inForeground()) return;
+  const active = () => revision === version && inForeground();
+  const group = reminderGroup(userId);
+  recoveryTimer = window.setTimeout(() => {
+    recoveryTimer = undefined;
+    if (!active()) return;
+    void enqueue(async () => {
+      if (!active()) return;
+      const permission = await withTimeout(LocalNotifications.checkPermissions(), 4000, 'checkPermissions');
+      if (permission.display !== 'granted' || !active()) return;
+      const pending = await withTimeout(LocalNotifications.getPending(), 4000, 'getPending');
+      const delivered = await withTimeout(LocalNotifications.getDeliveredNotifications(), 4000, 'getDeliveredNotifications');
+      const posted = new Set(delivered.notifications.map(n => n.id));
+      const waiting = new Map(pending.notifications.map(n => [n.id, n]));
+      const now = Date.now();
+      const missed = overdue.filter(({ id, body, planId, at }) => {
+        const entry = waiting.get(id);
+        const age = now - at.getTime();
+        return age >= 0 && age < ANDROID_PENDING_GRACE_MS && !posted.has(id)
+          && entry?.body === body && entry.extra?.userId === userId && entry.extra.group === group
+          && entry.extra.planId === planId && entry.extra.at === at.getTime();
+      });
+      if (!missed.length || !active()) return;
+      // An immediate Android notification does not clear the plugin's saved
+      // alarm. Retire that entry first, in the same queue as account cleanup.
+      await LocalNotifications.cancel({ notifications: missed.map(({ id }) => ({ id })) });
+      if (revision !== version) return;
+      await LocalNotifications.schedule({ notifications: missed.map(({ id, title, body, planId, at }) => ({
+        id, title, body, group, extra: { userId, group, planId, at: at.getTime() },
+      })) });
+    }).catch(() => console.warn('Android reminder recovery failed'));
+  }, 5000);
+}
+
 async function reconcile(userId: number, plans: ReminderPlanLike[], revision?: number) {
   const android = isAndroid();
   const cutoff = new Date(Date.now() - (android ? ANDROID_PENDING_GRACE_MS : 0));
@@ -58,6 +105,7 @@ async function reconcile(userId: number, plans: ReminderPlanLike[], revision?: n
   const pending = await withTimeout(LocalNotifications.getPending(), 4000, 'getPending');
   const cancel: { id: number }[] = [];
   const upgrades = new Set<number>();
+  const overdue: ReminderScheduleItem[] = [];
   for (const { id, extra, body } of pending.notifications) {
     // Older PlainList notifications have a planId but no account. Retire
     // those once, without cancelling unrelated notifications on this device.
@@ -71,13 +119,16 @@ async function reconcile(userId: number, plans: ReminderPlanLike[], revision?: n
       && item.at.getTime() === extra.at && item.body === body) {
       // The plugin replaces a future non-wakeup alarm by ID. Once due,
       // cancelling it can also remove the just-posted notification.
+      if (android && extra.at <= Date.now()) overdue.push(item);
       if (!android || extra.allowWhileIdle === true) desired.delete(id);
       else upgrades.add(id);
     } else cancel.push({ id });
   }
   if (revision != null && revision !== version) return;
   if (cancel.length) await LocalNotifications.cancel({ notifications: cancel });
-  if (!desired.size || revision !== version) return;
+  if (revision !== version) return;
+  recoverOnResume(userId, overdue, revision);
+  if (!desired.size) return;
   const group = reminderGroup(userId);
   const now = Date.now();
   const future = [...desired.values()].filter(({ id, at }) =>
@@ -120,7 +171,7 @@ export const localScheduler: NotificationScheduler = {
   requestPermission: onLateResult => readPermission('requestPermissions', 15000, onLateResult),
 
   async syncFromPlans(plans: ReminderPlanLike[], userId: number) {
-    const revision = ++version;
+    const revision = nextRevision();
     const permission = await withTimeout(LocalNotifications.checkPermissions(), 4000, 'checkPermissions');
     if (revision !== version) return;
     if (permission.display !== 'granted') throw new Error('请在系统设置中允许通知');
@@ -130,7 +181,7 @@ export const localScheduler: NotificationScheduler = {
   },
 
   async clearAll(userId: number) {
-    version++;
+    nextRevision();
     await enqueue(async () => {
       try {
         await reconcile(userId, []);

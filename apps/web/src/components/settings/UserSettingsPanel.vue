@@ -64,7 +64,7 @@
               </button>
             </div>
             <p v-if="reminders.enabled && isAndroid()" class="us-account-hint">
-              安卓由系统安排通知，提醒可能稍晚送达。
+              安卓系统可能延迟或拦截提醒。若锁屏后收不到提醒，请检查本应用的锁屏通知和后台运行权限。
             </p>
             <p v-if="reminders.message" role="status">{{ reminders.message }}</p>
             <p class="us-account-hint">

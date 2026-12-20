@@ -22,6 +22,8 @@ const sync = () => localScheduler.syncFromPlans([plan], 74);
 
 beforeEach(() => {
   vi.clearAllMocks();
+  native.checkPermissions.mockReset().mockResolvedValue({ display: 'granted' });
+  native.getDeliveredNotifications.mockReset().mockResolvedValue({ notifications: [] });
   vi.useFakeTimers();
   vi.stubGlobal('window', { setTimeout, clearTimeout });
   setBusinessZone('Asia/Shanghai');
@@ -116,3 +118,42 @@ it('does not change iOS scheduling options', async () => {
   await sync();
   expect(native.schedule.mock.calls[0][0].notifications[0].schedule).toEqual({ at: new Date(at) });
 });
+
+it('recovers a frozen Android alarm once when it stays pending in the foreground', async () => {
+  vi.stubGlobal('document', { visibilityState: 'visible' });
+  vi.setSystemTime(at + 33_000);
+  native.getPending.mockResolvedValueOnce({ notifications: [current] })
+    .mockResolvedValueOnce({ notifications: [current] });
+  await sync();
+  await vi.advanceTimersByTimeAsync(4_999);
+  expect(native.cancel).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(native.cancel).toHaveBeenCalledWith({ notifications: [{ id: current.id }] });
+  expect(native.schedule).toHaveBeenCalledWith({ notifications: [
+    expect.objectContaining({ id: current.id, title: 'PlainList', body: plan.name, group: current.extra.group }),
+  ] });
+  expect(native.schedule.mock.calls[0][0].notifications[0]).not.toHaveProperty('schedule');
+  await sync();
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(native.schedule).toHaveBeenCalledTimes(1);
+});
+
+it.each(['delivered', 'gone', 'logout', 'hidden', 'foreign', 'revoked', 'edited', 'completed'])(
+  'skips Android catch-up if the reminder becomes %s during the grace period', async state => {
+    vi.stubGlobal('document', { visibilityState: 'visible' });
+    vi.setSystemTime(at + 33_000);
+    native.getPending.mockResolvedValueOnce({ notifications: [current] });
+    await sync();
+    if (state === 'delivered') native.getDeliveredNotifications.mockResolvedValueOnce({ notifications: [current] });
+    if (state === 'hidden') vi.stubGlobal('document', { visibilityState: 'hidden' });
+    if (state === 'logout') await localScheduler.clearAll(74);
+    if (state === 'completed') await localScheduler.syncFromPlans([{ ...plan, done: true }], 74);
+    if (state === 'revoked') native.checkPermissions.mockResolvedValueOnce({ display: 'denied' });
+    const pending = { ...current, extra: { ...current.extra } };
+    if (state === 'foreign') pending.extra.userId = 75;
+    if (state === 'edited') pending.extra.at += 60_000;
+    native.getPending.mockResolvedValue({ notifications: state === 'gone' ? [] : [pending] });
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(native.schedule).not.toHaveBeenCalled();
+    expect(native.cancel).not.toHaveBeenCalled();
+  });
