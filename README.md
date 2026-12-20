@@ -3,14 +3,15 @@
 > 面向个人习惯养成与任务规划的多尺度时间管理平台 —— 当下 · 日 · 周 · 月 · 年，一站式追踪你的每一秒。
 PlainList 是一个前后端分离的单仓库 TypeScript 项目。围绕「时间序列」组织信息，覆盖**当下、今日、周回顾、月度、年度**五个尺度；集成**终端式登录**、**AI 速记**（口语化输入 → 结构化今日清单）、**用户画像**（AI 从日回顾中提炼特质与证据）、以及 **3D / 星系 / 群岛式日回顾可视化**，并通过**插件市场**扩展主题与 widget。
 
-### 同系列toolkit
+## 同系列 Toolkit
 
-| 工具 | 状态 | 简介 |
-|------|------|------|
-| <u>***PlainList***</u> | 稳定发布 (v3.0.0) | 计划清单 |
-| Flow | 🔨 进行中 (10%) | 会议 |
-| Untitled | 🔨幻想中 (0%) | 网盘 |
-| docxEditor(TBD) | 🔨进行中 (25%) | 文档编辑器 |
+| 工具 | 状态 | 简介 | GitHub |
+| --- | --- | --- | --- |
+| ***PlainList*** | 稳定发布 (v3.0.0) | 计划清单 | <https://github.com/rainhuang0220/PlainList> |
+| Flow | 🔨 进行中 (30%) | 在线会议 | <https://github.com/rainhuang0220/Flow> |
+| Untitled | 🔨 幻想中 (0%) | 私人网盘 | <https://github.com/rainhuang0220/Untitled> |
+| DocxEditor | 🔨 进行中 (35%) | 文档编辑器 | <https://github.com/rainhuang0220/docxeditor> |
+| whereToken | 🔨 进行中 (75%) | Token 用量看板 | <https://github.com/rainhuang0220/whereToken> |
 
 ## 使用
 
@@ -230,9 +231,6 @@ npm run deploy:android -w @plainlist/web
 - 终端登录固定英文，工作台默认 `zh-CN`（语言切换方案见下方 TODO）
 ## TODO
 - [ ] **语言切换方案待确认**：是否在导航恢复 EN/中文切换、是否恢复 `lang-zh` 类语言插件、还是账号级 locale 偏好，尚未定案。
-## 同系列项目
-来自「个人效率工具箱」系列：
-- [Flow](https://github.com/rainhuang0220/Flow) — 视频会议，基于 WebRTC + SFU 的学习/原型项目
 ## 相关文档
 - [架构说明](docs/architecture.md)
 - [插件生态](docs/plugins.md)
