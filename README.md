@@ -7,7 +7,7 @@ PlainList 是一个前后端分离的单仓库 TypeScript 项目。围绕「时�
 
 | 工具 | 状态 | 简介 | GitHub |
 | --- | --- | --- | --- |
-| ***PlainList*** | 稳定发布 (v3.0.0) | 计划清单 | <https://github.com/rainhuang0220/PlainList> |
+| ***PlainList*** | 稳定发布 (v3.1.0) | 计划清单 | <https://github.com/rainhuang0220/PlainList> |
 | Flow | 🔨 进行中 (30%) | 在线会议 | <https://github.com/rainhuang0220/Flow> |
 | Untitled | 🔨 幻想中 (0%) | 私人网盘 | <https://github.com/rainhuang0220/Untitled> |
 | DocxEditor | 🔨 进行中 (35%) | 文档编辑器 | <https://github.com/rainhuang0220/docxeditor> |
@@ -19,7 +19,7 @@ PlainList 是一个前后端分离的单仓库 TypeScript 项目。围绕「时�
 - 下载：https://plainlist.space/download
 - GitHub Release：https://github.com/rainhuang0220/PlainList/releases
 
-当前稳定版本为 **v3.0.0**，覆盖 Web、macOS（Apple Silicon / Intel）与 Android。Windows 暂未提供。
+当前稳定版本为 **v3.1.0**，覆盖 Web、macOS（Apple Silicon / Intel）与 Android。Windows 暂未提供。
 
 - Web：直接打开 https://plainlist.space
 - macOS：下载 DMG，将 PlainList 拖入“应用程序”。当前构建尚未 Developer ID / 公证；首次打开若被 macOS 阻止，请前往“系统设置 → 隐私与安全性 → 仍要打开”
@@ -118,7 +118,7 @@ rainhuang        # 下一行提示 passphrase 时输入密码
 
 **旧版升级**　在轮换密钥前，用升级前的 `AI_USER_DEFAULT_API_KEY` 和 `AI_REVIEW_API_KEY` 环境配置运行 `npm run db:migrate`。迁移仅转换密钥完全匹配的旧副本，保留个人密钥和预设用户的有效模型、超时选择。旧版可能已经向客户端返回了默认密钥，请在升级后撤销旧密钥并替换。若先前已轮换，可仅为迁移进程提供旧配置并重复执行。无法取得旧密钥时，程序不能可靠地区分旧副本和个人密钥。
 
-升级前请参阅 [3.0.0 首轮重构升级与验收](docs/3.0.0-p0-upgrade.md)，核对计划收据表、桌面资料库授权与插件运行方式。
+升级前请先阅读 [3.1.0 升级说明](docs/3.1.0-upgrade.md)，再参阅 [3.0.0 首轮重构升级与验收](docs/3.0.0-p0-upgrade.md)，核对计划收据表、桌面资料库授权与插件运行方式。
 
 ## 常用命令
 ```bash
