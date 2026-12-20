@@ -17,8 +17,9 @@ const plans = ['habit', 'todo', 'habit'].map((type, index) => ({
   time: ['07:30', '10:00', '20:00'][index], sortOrder: index,
 }));
 
-for (const offline of [false, true]) {
-  test(`A → B → A with an unsent diary and AI draft (offline save: ${offline})`, async t => {
+for (const [offline, debounceFirst] of [[false, false], [true, false], [true, true]]) {
+  const attemptsBeforeRecovery = debounceFirst ? 2 : 1;
+  test(`A → B → A with an unsent diary and AI draft (offline save: ${offline}, autosave before logout: ${debounceFirst})`, async t => {
     const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE_PATH });
     t.after(() => browser.close());
     const page = await browser.newPage({
@@ -28,7 +29,7 @@ for (const offline of [false, true]) {
     page.setDefaultTimeout(7000);
     const errors = [], writes = [];
     page.on('pageerror', e => errors.push(e.message));
-    await page.clock.setFixedTime(new Date(day + 'T09:00:00+08:00'));
+    await page.clock.install({ time: new Date(day + 'T09:00:00+08:00') });
     await page.addInitScript(() => sessionStorage.setItem('pl_token', 'fake-A'));
     const server = {};
     let pendingYearRead;
@@ -90,7 +91,7 @@ for (const offline of [false, true]) {
           json = { entries: server[auth] || {} };
           break;
         case '/api/reviews/' + day:
-          if (offline && writes.filter(w => w.pathname === pathname).length <= 2) {
+          if (offline && writes.filter(w => w.pathname === pathname).length <= attemptsBeforeRecovery + 1) {
             return route.abort();
           }
           if (body.version !== (server[auth]?.[day]?.version ?? 0)) {
@@ -113,6 +114,7 @@ for (const offline of [false, true]) {
     async function switchTo(name) {
       await click('.user-menu-trigger');
       await click('.user-menu-item-danger');
+      if (name === 'bravo') await page.clock.resume();
       if (!offline) {
         const terminal = one('#term-body input');
         await terminal.fill('pl graphic');
@@ -169,14 +171,22 @@ for (const offline of [false, true]) {
     await one('.ai-intake-clear-check').check();
     await click('.ai-intake-close');
     await click('.day-secondary-tab:nth-child(2)');
+    // Keep the same account checks on slow machines. Exercise both orders
+    // explicitly instead of racing the native menu click against debounce.
+    await page.clock.pauseAt(new Date(day + 'T10:00:00+08:00'));
     await one('.review-textarea').fill('A diary');
+    if (debounceFirst) {
+      await page.clock.runFor(1000);
+      await one('.review-save-hint.error').waitFor();
+    }
     await switchTo('bravo');
     if (!offline) {
       assert.equal(typeof pendingYearRead, 'function');
       pendingYearRead();
     }
     const reviews = () => writes.filter(w => w.pathname.startsWith('/api/reviews/'));
-    assert.deepEqual(reviews(), [{ auth: 'Bearer fake-A', body: { content: 'A diary', version: 0 }, pathname: '/api/reviews/' + day }]);
+    const initial = { auth: 'Bearer fake-A', body: { content: 'A diary', version: 0 }, pathname: '/api/reviews/' + day };
+    assert.deepEqual(reviews(), Array(attemptsBeforeRecovery).fill(initial));
     assert.equal(await one('.review-textarea').inputValue(), '');
     assert.equal(await page.locator('.review-recovery').count(), 0);
     await click('.ai-intake-trigger');
@@ -214,7 +224,7 @@ for (const offline of [false, true]) {
       assert.deepEqual(server['Bearer fake-A'][day], { content: 'A diary', version: 2 });
     }
     await page.waitForFunction(() => document.querySelector('.review-textarea')?.value === 'A diary');
-    assert.deepEqual(reviews().map(w => w.body.version), offline ? [0, 0, 0, 1] : [0]);
+    assert.deepEqual(reviews().map(w => w.body.version), offline ? [...Array(attemptsBeforeRecovery).fill(0), 0, 0, 1] : [0]);
     assert.ok(reviews().every(w => w.auth === 'Bearer fake-A'));
     assert.equal(writes.some(w => w.pathname.startsWith('/api/plans')), false);
     assert.deepEqual(errors, []);

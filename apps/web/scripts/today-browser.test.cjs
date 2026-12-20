@@ -13,8 +13,10 @@ test('phone can continue to today and add from either end without sticky content
   }));
   const p = await setup(t, name => name === '/plans' ? { json: plans } : undefined, { width: 320 });
   await p.setViewportSize({ width: 320, height: 640 });
-  await p.locator('#s2').waitFor();
+  // Clock and Plans load independently. A placeholder is not an interactive section.
+  await p.locator('#s2 .today-add').waitFor();
   const today = p.locator('#s1 .continue-today');
+  await today.waitFor();
   assert.equal(await today.count(), 1);
   await today.tap();
   await p.waitForURL('**/#s2');
