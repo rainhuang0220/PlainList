@@ -148,3 +148,34 @@ it('settles in-flight checkpoints before reporting a partial failure and stops s
   expect(postDigest).toHaveBeenCalledTimes(2);
   expect(reconcile).not.toHaveBeenCalled();
 });
+
+it.each([4, 9, 30])('uploads %i days within the compact contract and checkpoints the whole conversation once', async length => {
+  const { appendActivityDigestSchema } = await import('@plainlist/shared');
+  const days = Array.from({ length }, (_, n) => '2026-09-' + String(n + 1).padStart(2, '0'));
+  const digest = {
+    sourceType: 'chatgpt-local-sync', sourceExternalId: 'conversation', idempotencyKey: 'stable-local-conversation',
+    dateKey: days.at(-1), occurredAt: days.at(-1) + 'T06:00:00Z', summary: '压缩事实',
+    localFacts: days.map(dateKey => ({ dateKey, category: 'engineering', title: '完成代码', completed: true })),
+    dailySemanticFacts: days.map(dateKey => ({ dateKey, topic: '代码', status: 'completed', summary: '完成了代码回归测试。' })),
+    outputs: days.map(() => '完成代码'), activities: days.map(() => '完成代码'),
+  };
+  const posted: string[] = [];
+  const acknowledge = vi.fn(async () => { expect(posted).toEqual(days); });
+  const scan = vi.fn().mockResolvedValue({ status: 'enabled', checked: 1, changed: 1, skipped: 0, digests: [{ hash: 'a'.repeat(64), digest }] });
+  await syncChatgptActivity({ userScope: 'ticket', reason: 'manual', scan, acknowledge, reconcile: vi.fn(),
+    postDigest: async body => {
+      const parsed = appendActivityDigestSchema.parse(body);
+      const sent = parsed.localFacts!.map(fact => fact.dateKey);
+      expect(sent).toEqual(parsed.dailySemanticFacts!.map(fact => fact.dateKey));
+      posted.push(...sent);
+      return { factCount: sent.length, affectedDates: sent };
+    } });
+  expect(acknowledge).toHaveBeenCalledTimes(2);
+  if (length > 6) {
+    acknowledge.mockClear();
+    const upload = vi.fn().mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('interrupted'));
+    await expect(syncChatgptActivity({ userScope: 'ticket', reason: 'manual', scan, acknowledge,
+      reconcile: vi.fn(), postDigest: upload })).rejects.toThrow('interrupted');
+    expect(acknowledge).not.toHaveBeenCalled();
+  }
+});

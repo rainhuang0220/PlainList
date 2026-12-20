@@ -70,3 +70,23 @@ it('does not replace a newer sync result with stale or failed status reads', asy
   expect(store.connectionError).toBe(true);
   expect(store.connection.syncState).toBe('complete');
 });
+
+it('evicts cached profile text before a delayed profile read can repopulate it', async () => {
+  const { useUserProfileStore } = await import('@/features/user-profile/model/useUserProfileStore');
+  setActivePinia(createPinia());
+  const profile = useUserProfileStore();
+  const store = useChatgptActivityStore();
+  const stale = { traits: [{ id: 9, title: '自动', generatedSummary: 'XYZ', impactRatio: 0.2 }] };
+  api.get.mockResolvedValueOnce(stale);
+  await profile.fetch();
+  expect(profile.drafts[9].userSummary).toBe('XYZ');
+  profile.drafts[9].title = '手动草稿';
+  let resolve!: (response: unknown) => void;
+  api.get.mockReturnValueOnce(new Promise(r => { resolve = r; }));
+  const late = profile.fetch();
+  await store.excludeSourceDay({ id: 9, date: '2026-09-01', summaries: ['XYZ'] });
+  resolve(stale);
+  await late;
+  expect(JSON.stringify([profile.traits, profile.drafts])).not.toContain('XYZ');
+  expect(profile.drafts[9].title).toBe('手动草稿');
+});

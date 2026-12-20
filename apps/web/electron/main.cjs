@@ -19,7 +19,7 @@ const { createWidgetPermissions } = require('./widget-permissions.cjs');
 const { startFishTimeLocal } = require('./fishtime-local.cjs');
 const { createChatgptSyncSession } = require('./chatgpt-sync-session.cjs');
 const { createDesktopApiSession, PRODUCTION_API_ORIGIN } = require('./desktop-api.cjs');
-const { createChatgptSyncSignalCoordinator } = require('./chatgpt-sync-scheduler.cjs');
+const { createChatgptSyncSignalCoordinator, watchArchiveDirectory } = require('./chatgpt-sync-scheduler.cjs');
 
 const isDev = !app.isPackaged;
 const APP_NAME = 'PlainList';
@@ -33,17 +33,7 @@ function watchLibrary(rootPath, ticket) {
     setTimer: setTimeout,
     clearTimer: clearTimeout,
   });
-  let watcher;
-  try {
-    watcher = fs.watch(path.join(rootPath, 'JSON'), { recursive: true }, signals.markDirty);
-    watcher.on('error', signals.markDirty);
-  } catch {
-    signals.markDirty();
-  }
-  return {
-    stop() { signals.stop(); watcher?.close(); },
-    wake() { signals.request('wake'); },
-  };
+  return watchArchiveDirectory(signals, () => fs.watch(path.join(rootPath, 'JSON'), { recursive: true }, signals.markDirty));
 }
 
 const sync = createChatgptSyncSession({
@@ -95,6 +85,7 @@ handle('chatgpt-local-sync:status', sync.status);
 handle('chatgpt-local-sync:scan', sync.scan);
 handle('chatgpt-local-sync:acknowledge', sync.acknowledge);
 handle('chatgpt-local-sync:set-paused', sync.setPaused);
+handle('chatgpt-local-sync:confirm-disconnect', sync.confirmDisconnect);
 handle('chatgpt-local-sync:disable', sync.disable);
 
 function resolveIndexHtml() {

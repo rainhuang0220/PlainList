@@ -1,17 +1,24 @@
 import type { PlanBatch, PlanRecord, PlanType, TrashedPlan } from '@plainlist/shared';
 import { sortPlansByTime } from '@plainlist/shared';
 import { defineStore } from 'pinia';
-import { ref } from 'vue';
+import { ref, watch } from 'vue';
+import { useAuthStore } from '@/features/auth/model/useAuthStore';
 import { useApi } from '@/shared/api/useApi';
 
 export const usePlansStore = defineStore('plans', () => {
   const { del, get, patch, post } = useApi();
+  const auth = useAuthStore();
   const plans = ref<PlanRecord[]>([]);
 
   const loaded = ref(false);
   const loading = ref(false);
   const error = ref('');
+  let generation = 0;
+  let revision = 0;
   let readVersion = 0;
+  // Keep tombstones as well as changes. A delayed full-list reply must not
+  // recreate a deleted plan or erase a concurrent addition or undo.
+  const changes = new Map<number, { started: number; published: number }>();
   const pendingKeys = new Map<string, string>();
 
   // A lost response may already have committed. Reuse its key only for the
@@ -36,20 +43,47 @@ export const usePlansStore = defineStore('plans', () => {
     }
   }
 
-  function publish(next: PlanRecord[]) {
-    readVersion++;
+  function beginWrite() {
+    return { owner: generation, started: ++revision };
+  }
+
+  function assertOwner(owner: number) {
+    if (owner !== generation) throw new DOMException('登录已变化。', 'AbortError');
+  }
+
+  function applyChange(write: ReturnType<typeof beginWrite>, id: number, row?: PlanRecord) {
+    assertOwner(write.owner);
+    if ((changes.get(id)?.started ?? 0) > write.started) return;
+    const next = plans.value.filter(plan => plan.id !== id);
+    if (row) next.push(row);
+    changes.set(id, { started: write.started, published: ++revision });
     plans.value = sortPlansByTime(next);
-    loading.value = false;
+  }
+
+  // Merge only the writes acknowledged since this request began. The rest
+  // of the snapshot (including changes on another device) is authoritative.
+  function reconcile(rows: PlanRecord[], started: number) {
+    const next = new Map(rows.map(row => [row.id, row]));
+    const current = new Map(plans.value.map(row => [row.id, row]));
+    for (const [id, change] of changes) {
+      if (change.published <= started) continue;
+      const row = current.get(id);
+      if (row) next.set(id, row);
+      else next.delete(id);
+    }
+    plans.value = sortPlansByTime([...next.values()]);
   }
 
   async function fetch() {
     const version = ++readVersion;
+    const started = ++revision;
     loading.value = true;
     error.value = '';
     try {
       const result = await get<PlanRecord[]>('/plans');
       if (version !== readVersion) return;
-      publish(result);
+      reconcile(result, started);
+      loading.value = false;
       loaded.value = true;
     } catch (cause) {
       if (version !== readVersion) return;
@@ -86,9 +120,9 @@ export const usePlansStore = defineStore('plans', () => {
       payload.durationMinutes = durationMinutes;
     }
 
+    const write = beginWrite();
     const createdPlan = await submit<PlanRecord>('/plans', payload);
-    const withoutDuplicate = plans.value.filter((plan) => plan.id !== createdPlan.id);
-    publish([...withoutDuplicate, createdPlan]);
+    applyChange(write, createdPlan.id, createdPlan);
     return createdPlan;
   }
 
@@ -99,8 +133,9 @@ export const usePlansStore = defineStore('plans', () => {
     time?: string;
     durationMinutes?: number | null;
   }) {
+    const write = beginWrite();
     const updatedPlan = await patch<PlanRecord>(`/plans/${id}`, updates);
-    publish(plans.value.map((plan) => plan.id === id ? updatedPlan : plan));
+    applyChange(write, id, updatedPlan);
     return updatedPlan;
   }
 
@@ -113,33 +148,51 @@ export const usePlansStore = defineStore('plans', () => {
   }
 
   async function stop(id: number, day: string) {
+    const write = beginWrite();
     const changed = await post<PlanRecord>(`/plans/${id}/stop`, { day });
-    publish(plans.value.map(plan => plan.id === id ? changed : plan));
+    applyChange(write, id, changed);
   }
 
   async function restore(id: number, source: 'stopped' | 'trash') {
+    const write = beginWrite();
     const restored = await post<PlanRecord>(`/plans/${id}/restore`, { source });
-    publish([...plans.value.filter(plan => plan.id !== id), restored]);
+    applyChange(write, id, restored);
   }
 
   async function remove(id: number, checkedDays: number) {
+    const write = beginWrite();
     await del<{ ok: true }>(`/plans/${id}?checkedDays=${checkedDays}`);
-    publish(plans.value.filter((plan) => plan.id !== id));
+    applyChange(write, id);
   }
 
   async function commitBatch(payload: Omit<PlanBatch, 'operationId'>) {
+    const write = beginWrite();
+    const existing = new Set(plans.value.map(plan => plan.id));
     const result = await submit<PlanRecord[]>('/plans/batch', payload);
-    publish(result);
+    assertOwner(write.owner);
+    reconcile(result, write.started);
+    const published = ++revision;
+    // Batch writes insert new IDs and remove only explicitly previewed tasks.
+    // Do not mark unrelated members of the returned snapshot as edits.
+    for (const { id } of [...payload.expected, ...result.filter(row => !existing.has(row.id))]) {
+      if ((changes.get(id)?.published ?? 0) <= write.started) {
+        changes.set(id, { started: write.started, published });
+      }
+    }
   }
 
   function clear() {
+    generation++;
     readVersion++;
+    changes.clear();
     pendingKeys.clear();
     loaded.value = false;
     loading.value = false;
     error.value = '';
     plans.value = [];
   }
+
+  watch(() => auth.sessionVersion, clear, { flush: 'sync' });
 
   return {
     plans, loaded, loading, error,

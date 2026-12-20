@@ -307,6 +307,7 @@
 </template>
 
 <script setup lang="ts">
+import { businessNow } from '@/shared/clock/businessTime';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { timeSchema, toDateKey, type PlanType } from '@plainlist/shared';
 import { useDialogLayer } from '@/shared/ui/useDialogLayer';
@@ -345,10 +346,10 @@ async function offerRetry(kind: 'parse' | 'commit') {
   retryEl.value?.scrollIntoView({ block: 'nearest' });
 }
 
-const sessionDateKey = ref(toDateKey(new Date()));
+const sessionDateKey = ref(toDateKey(businessNow()));
 
 function todayKey() {
-  return toDateKey(new Date());
+  return toDateKey(businessNow());
 }
 
 function syncSessionDate() {
@@ -1261,6 +1262,21 @@ onUnmounted(() => {
   .ai-intake-commit { justify-content: center; }
   .ai-intake-close { margin: -6px -8px 0 0; }
   .ai-intake-kicker { display: none; }
+  .pl-short-viewport .ai-intake-panel {
+    height: calc(var(--pl-visible-height) - var(--safe-top, 0px));
+    max-height: none;
+    padding-top: 4px;
+    gap: 6px;
+    scroll-padding-block: 4px;
+  }
+  .pl-short-viewport .ai-intake-head { order: -3; align-items: center; }
+  .pl-short-viewport .ai-intake-subtitle { display: none; }
+  .pl-short-viewport .ai-intake-input-shell { order: -2; padding-block: 4px; }
+  .pl-short-viewport .ai-intake-input { display: block; height: 48px; }
+  .pl-short-viewport .ai-intake-input-meta { padding-top: 0; }
+  .pl-short-viewport .ai-intake-actions { order: -1; flex-direction: row; align-items: center; gap: 4px; }
+  .pl-short-viewport .ai-intake-status { flex-basis: 6em; }
+  .pl-short-viewport .ai-intake-buttons { flex: 1 1 228px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .ai-intake-panel, .ai-intake-panel *, .ai-intake-trigger * {

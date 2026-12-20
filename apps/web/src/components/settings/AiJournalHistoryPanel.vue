@@ -26,8 +26,7 @@
       <article ref="readerRef" class="article">
         <template v-if="selectedWeekly">
           <h3>{{ presentWeekRange(selectedWeekly.weekStart, selectedWeekly.weekEnd) }}</h3>
-          <!-- eslint-disable-next-line vue/no-v-html -->
-          <div class="prose" v-html="renderSafeMarkdown(selectedWeekly.narrativeMarkdown || selectedWeekly.content?.summary || '')" />
+          <MarkdownReader class="prose" :text="selectedWeekly.narrativeMarkdown || selectedWeekly.content?.summary || ''" />
         </template>
         <div v-else>
           <p v-if="sync || activity.connectionError" class="muted">暂时没有可阅读的周度洞察。</p>
@@ -40,7 +39,7 @@
 </template>
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
-import { renderSafeMarkdown } from '@/features/chatgpt-activity/safeMarkdown';
+import MarkdownReader from '@/features/chatgpt-activity/MarkdownReader.vue';
 import { presentAiJournalEmpty, presentWeekRange } from '@/features/chatgpt-activity/presentAiJournal';
 import { applyWeeklyReaderScrollReset } from '@/features/chatgpt-activity/resetWeeklyReaderScroll';
 import { selectVisibleClosedWeeks } from '@/features/chatgpt-activity/selectVisibleClosedWeeks';

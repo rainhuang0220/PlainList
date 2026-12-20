@@ -5,7 +5,8 @@ import type {
   UserProfileTraitRecord,
 } from '@plainlist/shared';
 import { defineStore } from 'pinia';
-import { reactive, ref } from 'vue';
+import { reactive, ref, watch } from 'vue';
+import { useAuthStore } from '@/features/auth/model/useAuthStore';
 import { useApi } from '@/shared/api/useApi';
 
 export const useUserProfileStore = defineStore('userProfile', () => {
@@ -15,6 +16,7 @@ export const useUserProfileStore = defineStore('userProfile', () => {
   const drafts = reactive<Record<number, Edit>>({});
   const base = new Map<number, Edit>();
   let readId = 0;
+  let sourceRevision = 0;
   const changed = new Map<number, number>();
   let revision = 0;
   function editFor(trait: UserProfileTraitRecord) {
@@ -46,13 +48,20 @@ export const useUserProfileStore = defineStore('userProfile', () => {
     try {
       const response = await get<UserProfileResponse>('/user-profile');
       if (request !== readId) return response;
+      const received = new Set(response.traits.map(trait => trait.id));
+      for (const id of base.keys()) {
+        if (!received.has(id)) discardAutoDraft(id);
+      }
       traits.value = response.traits.map(trait => (changed.get(trait.id) ?? 0) > before
         ? traits.value.find(item => item.id === trait.id) ?? trait : trait);
       traits.value.forEach(editFor);
       lastRun.value = response.lastRun ?? null;
       return response;
     } catch (caughtError) {
-      error.value = caughtError instanceof Error ? caughtError.message : 'Failed to load user profile';
+      if (request === readId) {
+        invalidateSuggestions();
+        error.value = caughtError instanceof Error ? caughtError.message : 'Failed to load user profile';
+      }
       throw caughtError;
     } finally {
       if (request === readId) loading.value = false;
@@ -60,14 +69,18 @@ export const useUserProfileStore = defineStore('userProfile', () => {
   }
 
   async function analyze(): Promise<UserProfileAnalyzeResponse> {
+    const started = sourceRevision;
     analyzing.value = true;
     error.value = '';
     try {
       const result = await post<UserProfileAnalyzeResponse>('/user-profile/analyze', {});
-      await fetch();
+      if (started === sourceRevision) await fetch();
       return result;
     } catch (caughtError) {
-      error.value = caughtError instanceof Error ? caughtError.message : 'Failed to analyze user profile';
+      if (started === sourceRevision) {
+        invalidateSuggestions();
+        error.value = caughtError instanceof Error ? caughtError.message : 'Failed to analyze user profile';
+      }
       throw caughtError;
     } finally {
       analyzing.value = false;
@@ -81,10 +94,12 @@ export const useUserProfileStore = defineStore('userProfile', () => {
     enabled?: boolean;
     resetOverrides?: boolean;
   }) {
+    const started = sourceRevision;
     saving.value = true;
     error.value = '';
     try {
       const updated = await patch<UserProfileTraitRecord>(`/user-profile/${id}`, payload);
+      if (started !== sourceRevision) return;
       changed.set(id, ++revision);
       if (payload.resetOverrides) delete drafts[id];
       editFor(updated);
@@ -102,7 +117,29 @@ export const useUserProfileStore = defineStore('userProfile', () => {
     return get<UserProfileEvidenceRecord[]>(`/user-profile/${id}/evidence`);
   }
 
+  function discardAutoDraft(id: number) {
+    const draft = drafts[id];
+    const previous = base.get(id);
+    if (!draft || !previous) return;
+    if (draft.userSummary === previous.userSummary) draft.userSummary = previous.userSummary = '';
+    if (draft.title === previous.title) draft.title = previous.title = '';
+    if (draft.impactRatio === previous.impactRatio) draft.impactRatio = previous.impactRatio = 0;
+  }
+
+  // Hide cached suggestions before a new read, including when that read fails.
+  // Keep unsaved edits separate from the previous automatic defaults.
+  function invalidateSuggestions() {
+    sourceRevision++;
+    readId++;
+    loading.value = false;
+    for (const id of base.keys()) discardAutoDraft(id);
+    traits.value = [];
+    lastRun.value = null;
+    changed.clear();
+  }
+
   function clear() {
+    sourceRevision++;
     readId++;
     changed.clear();
     base.clear();
@@ -115,7 +152,11 @@ export const useUserProfileStore = defineStore('userProfile', () => {
     error.value = '';
   }
 
+  const auth = useAuthStore();
+  watch(() => auth.sessionVersion, clear, { flush: 'sync' });
+
   return {
+    invalidateSuggestions,
     traits,
     drafts,
     editFor,

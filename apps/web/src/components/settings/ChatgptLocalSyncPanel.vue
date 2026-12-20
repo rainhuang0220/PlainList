@@ -21,6 +21,7 @@
         <ol>
           <li>读取所选目录下的 JSON 对话文件，在本机提取活动。授权后自动监听变更。</li>
           <li>向 PlainList 上传会话标识、时间、摘要和按日提取的事实，可能含原文片段。活动日志和周回顾可能将这些内容发给已配置的模型服务。</li>
+          <li>同步内容也用于生成用户画像。启用的画像建议会加入 AI 速记提示，并发送给已配置的模型服务。排除活动后，旧自动建议会停用，手动编辑会保留。</li>
           <li>可暂停或解除连接。解除后清除本机进度，服务端已同步内容仍保留。更换资料库会重置进度。</li>
         </ol>
         <button type="button" class="settings-btn-primary" :disabled="busy" @click="authorize">同意并选择目录</button>
@@ -30,7 +31,7 @@
         <button v-if="isDesktop && !rootName" type="button" class="settings-btn-primary" :disabled="busy || !syncTicket" @click="choose">连接本地资料库</button>
         <button v-if="card.connected || connection.journalCount > 0" type="button" class="settings-btn-primary" @click="emit('openAiJournal')">查看周度洞察</button>
         <a
-          v-if="card.showDesktopDownload && !activity.connectionError"
+          v-if="card.showDesktopDownload && !activity.connectionError && sync?.phase !== 'paused'"
           class="text-link"
           href="https://github.com/rainhuang0220/PlainList/releases/latest"
           target="_blank"
@@ -55,12 +56,12 @@
   </div>
 </template>
 <script setup lang="ts">
+import { businessNow, wallTime } from '@/shared/clock/businessTime';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import ChatgptSourceHistory from './ChatgptSourceHistory.vue';
 import { processingLabel } from '@/features/chatgpt-activity/processingLabel';
 import { useActivityStatus } from '@/features/chatgpt-activity/useActivityStatus';
-import { useApi } from '@/shared/api/useApi';
-import { controlReportPending, desktopSyncBridge, syncTicket, syncState, syncProgress } from '@/features/chatgpt-activity/desktopSync';
+import { controlReportPending, reportDesktopControl, desktopSyncBridge, syncTicket, syncState, syncProgress } from '@/features/chatgpt-activity/desktopSync';
 import type { SyncSummary } from '@/features/chatgpt-activity/syncChatgptActivity';
 import { useAuthStore } from '@/features/auth/model/useAuthStore';
 import { useChatgptActivityStore } from '@/features/chatgpt-activity/useChatgptActivityStore';
@@ -73,7 +74,6 @@ const status = ref('disabled');
 const rootName = ref<string | null>(null);
 const busy = ref(false);
 const sync = useActivityStatus();
-const { post } = useApi();
 const refreshing = ref(false);
 const error = ref(false);
 const lastSyncAt = ref<string | null>(null);
@@ -100,11 +100,11 @@ const card = computed(() => presentChatgptActivityCard({
 
 function formatSync(value: string) {
   try {
-    const date = new Date(value);
-    const now = new Date();
-    const time = date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
-    if (date.toDateString() === now.toDateString()) return `今天 ${time}`;
-    return `${date.getMonth() + 1} 月 ${date.getDate()} 日 ${time}`;
+    const date = wallTime(new Date(value));
+    const now = businessNow();
+    const time = [date.hour, date.minute].map(part => String(part).padStart(2, '0')).join(':');
+    if (date.year === now.getFullYear() && date.month === now.getMonth() + 1 && date.day === now.getDate()) return `今天 ${time}`;
+    return `${date.month} 月 ${date.day} 日 ${time}`;
   } catch {
     return value;
   }
@@ -149,13 +149,7 @@ function checkNow() { window.dispatchEvent(new CustomEvent('chatgpt-activity:che
 async function reportControl(ticket: string) {
   const state = syncState.value;
   if (state !== 'paused' && state !== 'disabled') return;
-  let failed = false;
-  try {
-    await post('/chatgpt-activity/connection', { syncState: state });
-  } catch {
-    failed = true;
-  }
-  if (syncTicket.value === ticket && syncState.value === state) controlReportPending.value = failed;
+  await reportDesktopControl(ticket, state);
 }
 
 async function retryControlReport() {

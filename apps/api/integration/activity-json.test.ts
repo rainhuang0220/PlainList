@@ -5,7 +5,10 @@ import { listReviewIndex } from '../src/modules/reviews/service';
 import { WEEK_GOALS_SQL } from '../src/modules/activity-goals/snapshots';
 import { generateWeeklyIntelligence } from '../src/modules/activity-knowledge/weekly';
 
-// Explicit opt-in. A single connection owns all temporary tables. Never use the
+import { randomUUID } from 'node:crypto';
+
+// MySQL cannot reopen a temporary table twice in a grouped self-join.
+// Use a test-owned schema for the real snapshot query. Never use the
 // application pool, its environment configuration, or a live model provider.
 const url = process.env.PLAINLIST_TEST_MYSQL_URL;
 let connection: Connection;
@@ -38,7 +41,12 @@ it.skipIf(!url)('uses real MySQL JSON columns for initial writes, cache hits and
     socketPath: process.env.PLAINLIST_TEST_MYSQL_SOCKET || undefined,
     user: decodeURIComponent(target.username), password: decodeURIComponent(target.password), dateStrings: ['DATE'],
   });
+  const database = 'plainlist_test_activity_' + randomUUID().replaceAll('-', '');
+  let owned = false;
   try {
+    await connection.query('CREATE DATABASE ?? CHARACTER SET utf8mb4', [database]);
+    owned = true;
+    await connection.query('USE ??', [database]);
     const common = `id INT AUTO_INCREMENT PRIMARY KEY, user_id INT, status VARCHAR(24), input_hash CHAR(64),
       prompt_version VARCHAR(40), schema_version VARCHAR(40), content JSON, evidence_fact_ids JSON,
       provider VARCHAR(64), model VARCHAR(64), generated_at TIMESTAMP NULL, error_code VARCHAR(80)`;
@@ -49,7 +57,7 @@ it.skipIf(!url)('uses real MySQL JSON columns for initial writes, cache hits and
        UNIQUE(user_id, week_start)) ENGINE=InnoDB`);
     await connection.query(`CREATE TEMPORARY TABLE activity_facts (id INT, user_id INT, date_key DATE,
       fact_hash CHAR(64), category VARCHAR(32), summary VARCHAR(100), output_state VARCHAR(32), exploration_state VARCHAR(32))`);
-    await connection.query(`CREATE TEMPORARY TABLE activity_goal_snapshots (goal_id INT, user_id INT, effective_week DATE, version INT,
+    await connection.query(`CREATE TABLE activity_goal_snapshots (goal_id INT, user_id INT, effective_week DATE, version INT,
       title TEXT, description TEXT, priority_rank INT,
       time_horizon TEXT, domain TEXT, success_signals JSON, anti_goals JSON, status VARCHAR(32))`);
     await connection.query('CREATE TEMPORARY TABLE users (id INT PRIMARY KEY)');
@@ -102,6 +110,8 @@ it.skipIf(!url)('uses real MySQL JSON columns for initial writes, cache hits and
     });
     await expect(generateWeeklyIntelligence(user, '2026-09-07')).resolves.toMatchObject({ status: 'dirty', cached: false });
   } finally {
-    await connection.end();
+    try {
+      if (owned) await connection.query('DROP DATABASE ??', [database]);
+    } finally { await connection.end(); }
   }
 }, 15000);

@@ -114,7 +114,8 @@ describe('activity digest ingestion', () => {
     const factInserts = query.mock.calls.filter(([sql]) => /INSERT INTO activity_facts/i.test(String(sql)));
     expect(factInserts).toHaveLength(1);
     expect(factInserts[0]?.[1]).toContain('完成PlainList scheduler');
-    expect(JSON.stringify(factInserts[0]?.[1])).not.toMatch(/stale lease 修复/);
+    expect(factInserts[0]?.[1]?.[5]).toBe('完成PlainList scheduler');
+    expect(factInserts[0]?.[1]?.[6]).toMatch(/stale lease 修复/);
   });
 });
 
@@ -173,4 +174,20 @@ it('removing a local source invalidates journals, activity context, snapshots an
     expect(query.mock.calls.some(([sql]) => sql.includes(table))).toBe(true);
   }
   expect(tx.commit).toHaveBeenCalledOnce();
+});
+
+it('materializes old semantic-only days as activity facts and avoids manufacturing activity for empty local digests', async () => {
+  const days = Array.from({ length: 8 }, (_, n) => '2026-09-0' + (n + 1));
+  const local = { ...digest, sourceType: 'chatgpt-local-sync', localFacts: days.slice(0, 3).map(dateKey => ({
+    dateKey, category: 'engineering', title: '完成测试', completed: true,
+  })), dailySemanticFacts: days.map(dateKey => ({
+    dateKey, topic: '测试', status: 'completed', summary: '完成了代码回归测试。',
+  })) };
+  query.mockReset().mockResolvedValueOnce([[]]).mockResolvedValueOnce([{ insertId: 42 }]).mockResolvedValue([{ affectedRows: 1 }]);
+  await expect(appendActivityDigest(user, local)).resolves.toMatchObject({ factCount: 8, affectedDates: days });
+  const inserts = query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO activity_facts'));
+  expect(inserts.map(([, args]) => args[2])).toEqual(days);
+  query.mockReset().mockResolvedValueOnce([[]]).mockResolvedValueOnce([{ insertId: 44 }]).mockResolvedValue([{ affectedRows: 1 }]);
+  await expect(appendActivityDigest(user, { ...local, localFacts: [], dailySemanticFacts: [], activities: [], outputs: [] }))
+    .resolves.toMatchObject({ factCount: 0, affectedDates: [] });
 });

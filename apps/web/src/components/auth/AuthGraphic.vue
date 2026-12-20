@@ -228,7 +228,7 @@ function isValidUsername(value: string) {
 }
 
 async function finish(response: AuthSuccessResponse, name: string) {
-  await auth.setAuth(response.token, name, response.isAdmin, response.userId);
+  await auth.setAuth(response.token, name, response.isAdmin, response.userId, response.timeZone);
   emit('login');
 }
 

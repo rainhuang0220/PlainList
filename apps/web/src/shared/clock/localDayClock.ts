@@ -1,3 +1,4 @@
+import { businessCalendar } from './businessTime';
 import { msUntilNextLocalMidnight, toDateKey } from '@plainlist/shared';
 
 export type LocalDayClockDeps = {
@@ -11,12 +12,13 @@ export function createLocalDayClock(deps: LocalDayClockDeps = {}) {
   const setTimeoutFn = deps.setTimeoutFn ?? setTimeout;
   const clearTimeoutFn = deps.clearTimeoutFn ?? clearTimeout;
 
-  let currentKey = toDateKey(now());
+  const calendar = () => deps.now ? undefined : businessCalendar();
+  let currentKey = todayKey();
   let timer: ReturnType<typeof setTimeout> | null = null;
   const listeners = new Set<(dateKey: string) => void>();
 
   function todayKey(): string {
-    return toDateKey(now());
+    return calendar()?.currentDateKey() ?? toDateKey(now());
   }
 
   function clearTimer() {
@@ -28,7 +30,7 @@ export function createLocalDayClock(deps: LocalDayClockDeps = {}) {
 
   function scheduleMidnight() {
     clearTimer();
-    const wait = msUntilNextLocalMidnight(now());
+    const wait = calendar()?.millisecondsUntilNextMidnight() ?? msUntilNextLocalMidnight(now());
     const delay = wait > 0 ? wait : 24 * 60 * 60 * 1000;
     timer = setTimeoutFn(() => {
       timer = null;

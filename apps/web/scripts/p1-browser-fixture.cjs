@@ -4,12 +4,12 @@ const { chromium } = require('playwright');
 
 async function setup(t, handle, {
   signedIn = true, width = 1366, android = false, assets = [],
-  fixedTime = '2026-12-20T10:00:00+08:00',
+  timezoneId = 'Asia/Shanghai', fixedTime = '2026-12-20T10:00:00+08:00',
 } = {}) {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE_PATH });
   t.after(() => browser.close());
   const page = await browser.newPage({
-    viewport: { width, height: 844 }, timezoneId: 'Asia/Shanghai',
+    viewport: { width, height: 844 }, timezoneId,
     serviceWorkers: 'block', hasTouch: width < 600, locale: 'zh-CN',
   });
   const errors = [];
@@ -26,7 +26,8 @@ async function setup(t, handle, {
     const methods = {
       App: ['addListener', 'minimizeApp'], Preferences: ['get', 'set', 'remove'],
       Keyboard: ['addListener', 'hide'], StatusBar: ['setStyle'], SplashScreen: ['hide'],
-      LocalNotifications: ['checkPermissions', 'requestPermissions', 'getPending', 'cancel', 'schedule'],
+      LocalNotifications: ['checkPermissions', 'requestPermissions', 'getPending', 'cancel', 'schedule',
+        'getDeliveredNotifications', 'removeDeliveredNotifications'],
     };
     window.Capacitor = {
       PluginHeaders: Object.entries(methods).map(([name, names]) => ({
@@ -39,7 +40,7 @@ async function setup(t, handle, {
       async nativePromise(plugin, method, args) {
         window.calls.push(plugin + '.' + method);
         if (method === 'get') return { value: args.key === 'pl_token' && signedIn ? 'alpha' : null };
-        if (method === 'getPending') return { notifications: [] };
+        if (method === 'getPending' || method === 'getDeliveredNotifications') return { notifications: [] };
         if (method === 'checkPermissions') return { display: 'prompt' };
         if (method === 'requestPermissions') return { display: 'granted' };
         if (plugin === 'StatusBar') throw new Error('Unavailable plugin');

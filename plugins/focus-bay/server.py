@@ -128,13 +128,13 @@ app = Flask(__name__)
 
 @app.get("/")
 def index():
-    return send_from_directory(_WEB_DIR, "index.html")
+    return send_from_directory(_WEB_DIR, "index.html", max_age=0)
 
 
 @app.get("/plainlist-ready")
 def plainlist_ready():
     # Only this public identity marker is readable by a cross-origin Web UI.
-    response = jsonify(widget="focus-bay")
+    response = jsonify(widget="focus-bay", accountScopes=1)
     response.headers["Access-Control-Allow-Origin"] = "*"
     return response
 

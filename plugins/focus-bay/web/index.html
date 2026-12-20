@@ -451,6 +451,10 @@
           <span class="card-kicker">最近会话</span>
           <span class="card-meta" id="histMeta"></span>
         </div>
+        <div id="legacy" hidden>
+          设备上有未绑定账号的旧记录，已隔离。
+          <button id="clearLegacy" type="button" style="min-height:44px">清除旧记录</button>
+        </div>
         <div id="histList"><div class="hist-empty">还没有完成过的会话。</div></div>
       </div>
     </aside>
@@ -491,8 +495,25 @@
   const $ = (id) => document.getElementById(id);
 
   // ---------- settings & history persistence ----------
-  const SETTINGS_KEY = 'pl_focus_bay_settings';
-  const HISTORY_KEY = 'pl_focus_bay_history';
+  const owner = new URLSearchParams(location.hash.slice(1)).get('pl-scope') || '';
+  const scope = /^[a-f0-9]{64}$/.test(owner) ? owner : (window.top === window ? 'standalone' : '');
+  if (!scope) {
+    $('histList').textContent = '未能确认账号，请从新版 PlainList 重新打开。';
+    return;
+  }
+  const SETTINGS_KEY = 'pl_focus_bay_settings:' + scope;
+  const HISTORY_KEY = 'pl_focus_bay_history:' + scope;
+  const legacyKeys = ['pl_focus_bay_history', 'pl_focus_bay_settings'];
+  try {
+    $('legacy').hidden = !legacyKeys.some(key => localStorage.getItem(key) !== null);
+    $('clearLegacy').onclick = () => {
+      if (!confirm('仅在确认这些未绑定的旧记录和设置属于你时清除。此操作不可撤销，已绑定的记录不受影响。')) return;
+      try {
+        legacyKeys.forEach(key => localStorage.removeItem(key));
+        $('legacy').hidden = true;
+      } catch { $('legacy').textContent = '设备存储不可用，旧记录仍已隔离。'; }
+    };
+  } catch { /* Unavailable storage: keep this session in memory only. */ }
   const DEFAULTS = { fps: 6, minConf: 0.4, imgsz: 480, pauseOnDistraction: true, mirror: true, beep: false, showPreview: true };
 
   function loadJson(key, fallback) {
@@ -502,7 +523,9 @@
     } catch { return fallback; }
   }
   const settings = Object.assign({}, DEFAULTS, loadJson(SETTINGS_KEY, {}));
-  let history = loadJson(HISTORY_KEY, []);
+  const stored = loadJson(HISTORY_KEY, []);
+  let history = Array.isArray(stored) ? stored.filter(h => h &&
+    ['startedAt', 'totalMs', 'focusMs', 'distractionMs', 'distractionCount'].every(k => Number.isFinite(h[k]))) : [];
   function saveSettings() { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch {} }
   function saveHistory() { try { localStorage.setItem(HISTORY_KEY, JSON.stringify(history.slice(-30))); } catch {} }
 

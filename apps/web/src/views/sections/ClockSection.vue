@@ -7,7 +7,7 @@
           <span id="ct-hm">{{ hm }}</span><span id="ct-sec" style="font-size:.45em;color:var(--mid);vertical-align:baseline">{{ sec }}</span>
         </div>
         <div id="clock-date">{{ dateStr }}</div>
-        <div id="clock-week">{{ weekDayLabel }}</div>
+        <div id="clock-week">{{ weekDayLabel }}<span v-if="zone"> · {{ zone }}</span></div>
         <button type="button" class="continue-today" @click="$emit('today')">
           {{ t('clock.continue_today', i18n.locale === 'zh-CN' ? '继续今天' : 'Continue today') }}
           <span aria-hidden="true">↓</span>
@@ -52,6 +52,7 @@
 </template>
 
 <script setup>
+import { wallTime, businessCalendar } from '@/shared/clock/businessTime'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useI18nStore } from '@/shared/i18n/useI18nStore'
 
@@ -69,13 +70,19 @@ function ordinal(n) {
   return n + (s[(v - 20) % 10] || s[v] || s[0])
 }
 
-const now = ref(new Date())
+const time = ref(wallTime())
+const now = computed(() => new Date(time.value.year, time.value.month - 1, time.value.day, 12))
+const zone = computed(() => {
+  void time.value
+  const name = businessCalendar()?.timezone
+  return name && name !== Intl.DateTimeFormat().resolvedOptions().timeZone ? name : ''
+})
 let timer = null
 
-const hm = computed(() => pad(now.value.getHours()) + ':' + pad(now.value.getMinutes()))
-const sec = computed(() => ':' + pad(now.value.getSeconds()))
+const hm = computed(() => pad(time.value.hour) + ':' + pad(time.value.minute))
+const sec = computed(() => ':' + pad(time.value.second))
 
-const dayOfYear = computed(() => Math.floor((now.value - new Date(now.value.getFullYear(), 0, 0)) / 86400000))
+const dayOfYear = computed(() => (Date.UTC(time.value.year, time.value.month - 1, time.value.day) - Date.UTC(time.value.year, 0, 0)) / 86400000)
 const daysInYear = computed(() => {
   const y = now.value.getFullYear()
   return y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 366 : 365
@@ -88,7 +95,7 @@ const daysInMonth = computed(() => new Date(now.value.getFullYear(), now.value.g
 const monthPct = computed(() => Math.round(dayOfMonth.value / daysInMonth.value * 100))
 
 const dayPct = computed(() => {
-  const seconds = now.value.getHours() * 3600 + now.value.getMinutes() * 60 + now.value.getSeconds()
+  const seconds = time.value.hour * 3600 + time.value.minute * 60 + time.value.second
   return Math.round(seconds / 86400 * 100)
 })
 
@@ -119,11 +126,11 @@ const monthProgressLabel = computed(() => t('prog.days_elapsed', '{current} / {t
 }))
 
 const dayProgressLabel = computed(() => t('prog.time_elapsed', '{time} / 24:00', {
-  time: `${pad(now.value.getHours())}:${pad(now.value.getMinutes())}`,
+  time: `${pad(time.value.hour)}:${pad(time.value.minute)}`,
 }))
 
 onMounted(() => {
-  timer = setInterval(() => { now.value = new Date() }, 1000)
+  timer = setInterval(() => { time.value = wallTime() }, 1000)
 })
 
 onUnmounted(() => clearInterval(timer))

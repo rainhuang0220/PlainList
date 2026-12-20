@@ -1,16 +1,16 @@
 export function renderSafeMarkdown(markdown: string): string {
   const escape = (value: string) => value
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
   const inline = (value: string) => {
     let text = escape(value);
     text = text.replace(/`([^`]+)`/g, '<code>$1</code>');
     text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_match, label: string, href: string) => {
-      const decoded = href.replaceAll('&amp;', '&').trim();
+      const decoded = href.replace(/&amp;/g, '&').trim();
       if (!/^(https?:\/\/|mailto:)/i.test(decoded)) return label;
       return `<a href="${escape(decoded)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
     });

@@ -468,7 +468,6 @@ CREATE TABLE IF NOT EXISTS activity_source_dates (
   CONSTRAINT fk_activity_dates_source FOREIGN KEY (source_id) REFERENCES activity_sources(id) ON DELETE CASCADE,
   CONSTRAINT fk_activity_dates_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
 CREATE TABLE IF NOT EXISTS activity_recompute_queue (
   user_id INT UNSIGNED NOT NULL,
   date_key DATE NOT NULL,
@@ -480,21 +479,10 @@ CREATE TABLE IF NOT EXISTS activity_recompute_queue (
   KEY idx_recompute_due (updated_at, user_id),
   CONSTRAINT fk_recompute_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
 INSERT IGNORE INTO activity_source_dates (user_id, source_id, date_key)
 SELECT DISTINCT f.user_id, f.source_id, f.date_key
 FROM activity_facts f JOIN activity_sources s ON s.id = f.source_id AND s.user_id = f.user_id
 WHERE s.status = 'active';
-
--- Record legacy semantic dates beyond the compact localFacts list. No transcript is copied.
-INSERT IGNORE INTO activity_source_dates (user_id, source_id, date_key)
-SELECT s.user_id, s.id, j.fact_date
-FROM activity_sources s
-JOIN JSON_TABLE(COALESCE(s.compact_payload, JSON_OBJECT()), '$.dailySemanticFacts[*]'
-     COLUMNS (fact_date DATE PATH '$.dateKey' NULL ON ERROR)) j ON TRUE
-WHERE s.status = 'active' AND s.source_type = 'chatgpt-local-sync' AND j.fact_date IS NOT NULL;
-
--- Recover missing dates after old clients acknowledged a source before reconciling it.
 INSERT IGNORE INTO activity_recompute_queue (user_id, date_key, revision, needs_journal, needs_digest)
 SELECT d.user_id, d.date_key, UUID(), TRUE, TRUE
 FROM activity_source_dates d
@@ -503,7 +491,6 @@ LEFT JOIN chatgpt_daily_journals j ON j.user_id = d.user_id AND j.journal_date =
      AND j.source_type = 'chatgpt-local-sync'
 WHERE s.source_type = 'chatgpt-local-sync' AND d.date_key >= '2026-08-01'
   AND (j.id IS NULL OR j.status IN ('failed','dirty'));
-
 ALTER TABLE chatgpt_daily_journals ADD COLUMN composition_mode VARCHAR(32) NULL;
 ALTER TABLE activity_sources ADD COLUMN excluded_dates JSON NULL;
 
@@ -557,3 +544,41 @@ INSERT INTO schema_migrations (filename, checksum) VALUES ('018_activity_sync_go
 ALTER TABLE daily_reviews ADD COLUMN version INT UNSIGNED NOT NULL DEFAULT 1;
 
 INSERT INTO schema_migrations (filename, checksum) VALUES ('019_daily_review_version.sql', '19042396365565bf80b44fa5c87293ae0dd83c45a9c06d945c63e6ceeb15a700');
+
+-- 020_activity_revisions.sql
+-- A profile can only publish against the exact source revision it analyzed.
+CREATE TABLE IF NOT EXISTS user_profile_corpus (
+  user_id INT UNSIGNED NOT NULL PRIMARY KEY,
+  revision INT UNSIGNED NOT NULL DEFAULT 0,
+  analyzed_revision INT UNSIGNED NOT NULL DEFAULT 0,
+  CONSTRAINT fk_profile_corpus_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX idx_profile_trait_history ON user_profile_evidence (trait_id, review_date, id);
+
+-- Existing portraits have no proof of which revision they used. Keep all
+-- manual fields and hide unverified automatic suggestions until reanalysis.
+INSERT IGNORE INTO user_profile_corpus (user_id, revision)
+SELECT DISTINCT user_id, 1 FROM activity_sources;
+
+ALTER TABLE chatgpt_activity_connections ADD COLUMN generation INT UNSIGNED NOT NULL DEFAULT 0,
+  ADD COLUMN report_sequence INT UNSIGNED NOT NULL DEFAULT 0,
+  ADD COLUMN issue_codes JSON NULL;
+
+-- Incomplete uploads are invisible to profiles, history and summaries.
+-- Preserve the original source identity across upgrades and replacements.
+ALTER TABLE activity_sources ADD COLUMN last_upload_id VARCHAR(64) NULL;
+
+CREATE TABLE IF NOT EXISTS activity_upload_batches (
+  user_id INT UNSIGNED NOT NULL,
+  idempotency_key VARCHAR(128) NOT NULL,
+  upload_id VARCHAR(64) NOT NULL,
+  batch_index INT UNSIGNED NOT NULL,
+  payload JSON NOT NULL,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id, idempotency_key, batch_index),
+  KEY idx_activity_upload_expiry (user_id, updated_at),
+  CONSTRAINT fk_activity_upload_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO schema_migrations (filename, checksum) VALUES ('020_activity_revisions.sql', '3c73145fd85bc770ea8d9e7f2a4efe652da00295f7905a1975f5a04f8602aeb5');

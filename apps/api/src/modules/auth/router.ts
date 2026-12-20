@@ -1,3 +1,4 @@
+import { env } from '../../config/env';
 import { Router } from 'express';
 import { ZodError } from 'zod';
 import { logAuthEvent } from '../../shared/auditLog';
@@ -34,7 +35,7 @@ authRouter.post('/register', async (req, res) => {
   try {
     const result = await registerUser(req.body);
     logAuthEvent({ kind: 'register-ok', ip, username: result.username });
-    res.json(result);
+    res.json({ ...result, timeZone: env.APP_TIME_ZONE });
   } catch (error) {
     respondError(error, res);
   }
@@ -47,7 +48,7 @@ authRouter.post('/login', async (req, res) => {
   try {
     const result = await loginUser(req.body);
     logAuthEvent({ kind: 'login-ok', ip, username: result.username });
-    res.json(result);
+    res.json({ ...result, timeZone: env.APP_TIME_ZONE });
   } catch (error) {
     const status = typeof error === 'object' && error && 'status' in error
       ? Number((error as { status: number }).status)
@@ -72,5 +73,5 @@ authRouter.get('/accounts', async (_req, res) => {
 
 authRouter.get('/me', authMiddleware, (req, res) => {
   const user = (req as AuthRequest).user;
-  res.json({ userId: user.id, username: user.username, isAdmin: user.isAdmin });
+  res.json({ timeZone: env.APP_TIME_ZONE, userId: user.id, username: user.username, isAdmin: user.isAdmin });
 });

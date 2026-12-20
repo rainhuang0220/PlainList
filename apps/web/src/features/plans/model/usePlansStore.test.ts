@@ -7,6 +7,7 @@ const syncFromPlans = vi.fn();
 vi.mock('@/shared/api/useApi', () => ({ useApi: () => api }));
 vi.mock('@/shared/notifications', () => ({ getNotificationScheduler: () => ({ syncFromPlans, clearAll: vi.fn() }) }));
 
+import { useAuthStore } from '@/features/auth/model/useAuthStore';
 import { usePlansStore } from './usePlansStore';
 
 describe('usePlansStore add', () => {
@@ -128,5 +129,99 @@ describe('plan lifecycle', () => {
     expect(store.plans).toHaveLength(0);
     await store.restore(4, 'trash');
     expect(store.plans).toEqual([habit]);
+  });
+});
+
+describe('concurrent plan snapshots', () => {
+  const habit = { id: 1, name: 'walk', type: 'habit' as const, time: '09:00', sortOrder: 0 };
+  const ai = { ...habit, id: 2, name: 'AI' };
+  const manual = { ...habit, id: 3, name: 'manual' };
+  const day = '2026-09-01';
+  const batch = { userId: 1, mode: 'append' as const, day, items: [ai], expected: [] };
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    setActivePinia(createPinia());
+    usePlansStore().plans = [habit];
+  });
+
+  it.each([true, false])('merges a parallel add when the AI snapshot arrives first = %s', async first => {
+    const store = usePlansStore();
+    let releaseBatch!: () => void, releaseAdd!: () => void;
+    api.post.mockImplementationOnce(() => new Promise(resolve => { releaseBatch = () => resolve([habit, ai]); }))
+      .mockImplementationOnce(() => new Promise(resolve => { releaseAdd = () => resolve(manual); }));
+    const accepting = store.commitBatch(batch);
+    const adding = store.add(manual.name, manual.type, manual.time);
+    if (first) {
+      releaseBatch();
+      await accepting;
+      releaseAdd();
+    } else {
+      releaseAdd();
+      await adding;
+      releaseBatch();
+    }
+    await Promise.all([accepting, adding]);
+    expect(store.plans).toEqual([habit, ai, manual]);
+  });
+
+  it('preserves edits, trash, stop and undo across a delayed snapshot and then accepts a fresh read', async () => {
+    const store = usePlansStore();
+    const removed = { ...habit, id: 4 };
+    const undo = { ...habit, id: 5 };
+    const before = [habit, removed, undo];
+    store.plans = before;
+    let finish!: () => void;
+    api.post.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve([...before, ai]); }))
+      .mockResolvedValueOnce({ ...undo, stoppedFrom: day })
+      .mockResolvedValueOnce(undo)
+      .mockResolvedValueOnce(manual);
+    const accepting = store.commitBatch(batch);
+    const edited = { ...habit, name: 'morning walk' };
+    api.patch.mockResolvedValueOnce(edited);
+    await store.update(habit.id, { name: edited.name });
+    await store.remove(removed.id, 0);
+    await store.stop(undo.id, day);
+    await store.restore(undo.id, 'stopped');
+    await store.restore(manual.id, 'trash');
+    finish();
+    await accepting;
+    expect(store.plans).toEqual([edited, ai, manual, undo]);
+    api.get.mockResolvedValueOnce([ai]);
+    await store.fetch();
+    expect(store.plans).toEqual([ai]);
+  });
+
+  it('keeps local mutations and unrelated remote changes when a foreground GET returns late', async () => {
+    const store = usePlansStore();
+    let finish!: () => void;
+    api.get.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve([habit, ai]); }));
+    const reading = store.fetch();
+    await store.remove(habit.id, 0);
+    api.post.mockResolvedValueOnce(manual);
+    await store.add(manual.name, manual.type, manual.time);
+    finish();
+    await reading;
+    expect(store.plans).toEqual([ai, manual]);
+  });
+
+  it('ignores stale per-plan completions and rejects a previous session’s batch', async () => {
+    const store = usePlansStore();
+    let finish!: () => void;
+    api.post.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ ...habit, stoppedFrom: day }); }))
+      .mockResolvedValueOnce(habit);
+    const stopping = store.stop(habit.id, day);
+    await store.restore(habit.id, 'stopped');
+    finish();
+    await stopping;
+    expect(store.plans).toEqual([habit]);
+    api.post.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve([ai]); }));
+    const pending = store.commitBatch(batch);
+    useAuthStore().sessionVersion++;
+    expect(store.plans).toEqual([]);
+    store.plans = [manual];
+    finish();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(store.plans).toEqual([manual]);
   });
 });

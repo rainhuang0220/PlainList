@@ -168,7 +168,9 @@ export async function composeDailyJournal(
   if (!input.topics.length || !fallback) {
     return { text: fallback, compositionMode: 'fallback', providerCalled: false, fallbackReason: 'empty_output' };
   }
-  if (!options.tryModel || !options.complete) {
+  // Keep future intent in the user's own words, including mixed days where
+  // other work on the same project was actually completed.
+  if (!options.tryModel || !options.complete || input.topics.some(topic => topic.status === 'planned')) {
     return { text: fallback, compositionMode: 'fallback', providerCalled: false };
   }
 

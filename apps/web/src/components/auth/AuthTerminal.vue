@@ -36,7 +36,7 @@
         </button>
       </div>
     </div>
-    <button type="button" class="term-graphic" :disabled="submitting" @click.stop="emit('graphic')">图形登录</button>
+    <button type="button" class="term-graphic" :disabled="submitting" @click.stop="emit('graphic')">Use login form</button>
     <slot />
   </div>
 </template>
@@ -262,7 +262,7 @@ function isValidUsername(value: string) {
 }
 
 async function completeAuth(response: AuthSuccessResponse, username: string, messageLines: string[]) {
-  await auth.setAuth(response.token, username, response.isAdmin, response.userId);
+  await auth.setAuth(response.token, username, response.isAdmin, response.userId, response.timeZone);
   messageLines.forEach((line) => print(line, 'ok'));
   print('  opening dashboard...', 'out');
   closing.value = true;

@@ -1,5 +1,9 @@
 <template>
   <div class="theme-settings">
+    <div v-if="marketplace.themeError" class="theme-error" role="alert">
+      {{ marketplace.themeError }}
+      <button type="button" :disabled="marketplace.themeLoading" @click="marketplace.retryTheme()">重试载入主题</button>
+    </div>
     <p class="theme-hint">点击预览主题，确认应用后保存。</p>
     <div v-if="loading" class="theme-loading">{{ t('settings.theme_loading', '加载主题…') }}</div>
     <div v-else class="theme-grid">
@@ -81,6 +85,7 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.theme-error button { min-height: 44px; padding: 0 10px; text-decoration: underline; }
 .preview-actions { display: flex; gap: 12px; margin-top: 12px; }
 .preview-actions button { min-height: 44px; border-radius: 6px; padding: 8px 12px; cursor: pointer; }
 .theme-hint { font-size: 13px; color: var(--muted, #5a5a60); margin: 0 0 16px; }

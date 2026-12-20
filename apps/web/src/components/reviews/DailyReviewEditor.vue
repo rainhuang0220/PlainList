@@ -61,6 +61,7 @@
 </template>
 
 <script setup lang="ts">
+import { businessNow } from '@/shared/clock/businessTime';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useAuthStore } from '@/features/auth/model/useAuthStore';
 import { useReviewsStore } from '@/features/reviews/model/useReviewsStore';
@@ -76,7 +77,7 @@ const i18n = useI18nStore();
 const owner = auth.userId;
 const recovery = reviewRecovery(owner);
 const editor = createDailyReviewSession({
-  now: () => new Date(),
+  now: () => businessNow(),
   persist: reviews.persist,
   load: reviews.readDay,
 });

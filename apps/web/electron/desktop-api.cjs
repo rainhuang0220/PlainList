@@ -40,7 +40,7 @@ function createDesktopApiRequest(fetchImpl) {
 }
 
 function apiDeadline({ path }) {
-  return /^\/(ai-intake|user-profile\/analyze|reviews\/weekly-summary)/.test(path) ? 180000 : 20000;
+  return /^\/(ai-intake|user-profile\/analyze|reviews\/weekly-summary|chatgpt-activity\/reconcile)/.test(path) ? 180000 : 20000;
 }
 
 function createDesktopApiSession(fetchImpl, authenticate, deadline = apiDeadline) {

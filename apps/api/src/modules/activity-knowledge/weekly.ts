@@ -56,7 +56,7 @@ export async function generateWeeklyIntelligence(user: AuthenticatedUser, rawWee
     const allowedIds = new Set(daily.flatMap(item => item.content.evidenceFactIds));
     const evidenceFactIds = Array.isArray(model.evidenceFactIds)
       ? model.evidenceFactIds.filter((id: number) => allowedIds.has(id)).slice(0, 30) : fallback.evidenceFactIds;
-    const content = schema.parse({ ...fallback, ...model, weekStart, evidenceFactIds });
+    const content = schema.parse({ ...fallback, ...model, weekStart, outputs: fallback.outputs, output: fallback.output, evidenceFactIds });
     return { content, provider: result.provider, model: result.model };
   };
   const result = await generate().catch(() => null);

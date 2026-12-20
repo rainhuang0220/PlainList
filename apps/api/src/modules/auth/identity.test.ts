@@ -36,5 +36,5 @@ it('restores the same authenticated ID through /me, ignoring any client-provided
       reject,
     );
   });
-  expect(body).toEqual({ userId: 17, username: 'alice', isAdmin: false });
+  expect(body).toEqual({ timeZone: process.env.APP_TIME_ZONE || 'Asia/Shanghai', userId: 17, username: 'alice', isAdmin: false });
 });

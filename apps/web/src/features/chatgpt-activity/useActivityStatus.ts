@@ -1,7 +1,14 @@
 import { computed } from 'vue';
-import type { SyncState } from '@plainlist/shared';
+import type { ArchiveIssue, SyncState } from '@plainlist/shared';
 import { desktopSyncBridge, syncProgress, syncState, syncTicket } from './desktopSync';
 import { useChatgptActivityStore } from './useChatgptActivityStore';
+
+const reasons: Record<ArchiveIssue, string> = {
+  invalid_archive: '归档格式无效', missing_conversation_id: '缺少会话 ID', missing_update_time: '缺少更新时间',
+  directory_unavailable: '目录不可读', file_unavailable: '文件不可读', file_changed_during_read: '文件正在更新',
+  partial_json: 'JSON 文件不完整', oversize_json: '文件超过 8 MB', symlink_skipped: '已跳过符号链接',
+  facts_truncated: '部分日期的活动超过每日保留上限',
+};
 
 export function useActivityStatus() {
   const activity = useChatgptActivityStore();
@@ -27,7 +34,11 @@ export function useActivityStatus() {
       case 'unavailable': return notice('资料库暂不可读', retry);
       case 'failed': return notice('同步未完成', desktop && !syncTicket.value ? '无法验证桌面会话，请重新登录。' : check);
       case 'processing': return notice('正在同步活动', count || '正在检查资料库和整理活动。');
-      case 'partial': return notice('部分同步成功', check);
+      case 'partial': {
+        const issues = progress?.issues?.map(code => reasons[code]).filter(Boolean).join('、');
+        return notice('部分同步成功', issues
+          ? `检查 ${progress?.checked ?? 0} 项，跳过 ${progress?.skipped ?? 0} 项。${issues}。${check}` : check);
+      }
       case 'complete': return notice('本次同步已完成', '桌面端会在资料库变化时自动检查。');
       default: return undefined;
     }

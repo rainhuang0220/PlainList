@@ -1,3 +1,4 @@
+import { businessNow } from '@/shared/clock/businessTime';
 import type { AiIntakeDiscarded, AiIntakeItem, AiIntakeResponse, PlanBatch, PlanSnapshot } from '@plainlist/shared';
 import {
   isPlanVisibleOnDate, planBatchPreviewSchema, resolveIntakeDuration, scheduleSlot, shiftDateKey,
@@ -65,7 +66,7 @@ export const useAiIntakeStore = defineStore('aiIntake', () => {
       }));
   });
 
-  async function parse(text: string, referenceDate = toDateKey(new Date())) {
+  async function parse(text: string, referenceDate = toDateKey(businessNow())) {
     if (committing.value) return;
     reset();
     const request = generation;
@@ -112,7 +113,7 @@ export const useAiIntakeStore = defineStore('aiIntake', () => {
   function assertCurrent() {
     const source = context.value;
     if (!source?.userId || auth.userId !== source.userId || auth.sessionVersion !== source.session
-      || source.day !== toDateKey(new Date())) {
+      || source.day !== toDateKey(businessNow())) {
       throw new Error('日期或登录账号已变化，请重新整理清单。');
     }
     if (selection.value && JSON.stringify(selection.value) !== JSON.stringify(currentTodos.value)) {

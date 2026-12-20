@@ -92,3 +92,23 @@ it('invalidates an edited habit’s history atomically', async () => {
   expect(range).toHaveBeenCalledWith(db, user.id, '2026-08-23', '2026-08-25');
   expect(db.commit).toHaveBeenCalledOnce();
 });
+
+it.each(['habit', 'todo'])('rejects changing a %s with recorded history under the check-in lock', async type => {
+  db.query.mockResolvedValueOnce([[{ id: row.id }]])
+    .mockResolvedValueOnce([[{ ...row, type, checked_days: 3, stopped_from: null }]]);
+  await expect(updatePlan(user, { id: row.id }, { type: type === 'habit' ? 'todo' : 'habit' }))
+    .rejects.toMatchObject({ status: 409, message: expect.stringContaining('历史统计') });
+  expect(sql()).toMatch(/FOR UPDATE[\s\S]*c\.done = 1 OR c\.actual_minutes IS NOT NULL/);
+  expect(sql()).not.toMatch(/UPDATE plans|DELETE FROM/);
+  expect(db.rollback).toHaveBeenCalledOnce();
+});
+
+it('keeps type-preserving edits available and allows conversion without recorded history', async () => {
+  const clean = { ...row, checked_days: 0, stopped_from: null };
+  db.query.mockResolvedValueOnce([[{ id: row.id }]]).mockResolvedValueOnce([[clean]])
+    .mockResolvedValueOnce([{ affectedRows: 1 }])
+    .mockResolvedValueOnce([[{ ...clean, type: 'todo', scheduled_date: '2026-08-25' }]]);
+  expect(await updatePlan(user, { id: row.id }, { type: 'todo' })).toMatchObject({ type: 'todo' });
+  expect(await updatePlan(user, { id: row.id }, { type: 'habit', name: '散步' })).toMatchObject({ type: 'habit' });
+  expect(db.commit).toHaveBeenCalledTimes(2);
+});

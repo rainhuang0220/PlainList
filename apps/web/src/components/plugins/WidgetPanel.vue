@@ -32,7 +32,7 @@
         v-if="ready"
         v-show="!loading"
         :title="title"
-        :src="src"
+        :src="frameUrl"
         class="wp-frame"
         sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
         :allow="permissionPolicy"
@@ -50,6 +50,9 @@ import { useAuthStore } from '@/features/auth/model/useAuthStore';
 import { controlFish, desktopWidgets, type FishAction } from '@/features/plugins/model/fishTime';
 import { checkWidget } from '@/features/plugins/model/widgetHealth';
 
+import { focusFrameUrl } from '@/features/plugins/model/focusScope';
+
+const frameUrl = ref('');
 const props = defineProps<{ title: string; src?: string; pluginId: string }>();
 const emit = defineEmits(['close', 'refresh']);
 const loading = ref(true);
@@ -113,6 +116,9 @@ watch([() => props.src, attempt, showFrame, () => props.pluginId], async ([src],
   });
   try {
     await checkWidget(props.pluginId, src, controller.signal);
+    const url = props.pluginId === 'focus-bay' ? await focusFrameUrl(src, auth.userId) : src;
+    if (closed) return;
+    frameUrl.value = url;
     if (!closed && props.pluginId === 'focus-bay' && desktop?.setFocusOrigin) {
       granted = true;
       await desktop.setFocusOrigin(new URL(src).origin);

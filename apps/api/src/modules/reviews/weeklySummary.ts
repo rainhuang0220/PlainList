@@ -1,3 +1,4 @@
+import { env } from '../../config/env';
 import type {
   AuthenticatedUser,
   PlanRecord,
@@ -6,7 +7,7 @@ import type {
 } from '@plainlist/shared';
 import {
   WEEKLY_SUMMARY_PROMPT_VERSION,
-  toDateKey,
+  createReviewClock, toDateKey,
   weeklySummaryWeekStartSchema,
 } from '@plainlist/shared';
 import { pool } from '../../db/pool';
@@ -171,7 +172,7 @@ async function collectEvidence(user: AuthenticatedUser, rawWeekStart: string): P
 
   const evidence = assembleWeeklyEvidence({
     weekStart,
-    todayKey: toDateKey(new Date()),
+    todayKey: createReviewClock({ timezone: env.APP_TIME_ZONE }).currentDateKey(),
     plans,
     checks,
     reviews,

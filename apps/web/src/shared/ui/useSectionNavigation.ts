@@ -28,7 +28,7 @@ export function useSectionNavigation(ready: Ref<boolean>) {
       const el = document.getElementById(target.section);
       if (!el || el.dataset.placeholder) return;
       pending = null;
-      const title = el.querySelector<HTMLElement>('h1,h2,.sec-tag,.section-title') ?? el;
+      const title = el.querySelector<HTMLElement>('h1,h2,.sec-tag,.section-title,.week-title') ?? el;
       title.tabIndex = -1;
       title.focus({ preventScroll: true });
       const animate = smooth && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -39,8 +39,11 @@ export function useSectionNavigation(ready: Ref<boolean>) {
     });
   }
 
-  function loaded(id: string) {
+  function loaded(id: string, retried = false) {
     if (pending?.section === id) reveal(pending);
+    else if (retried && !pending && id === activeSection.value) {
+      reveal({ section: id, offset: 0, depth: current()?.depth ?? 0 });
+    }
   }
 
   function scrollTo(id: string) {

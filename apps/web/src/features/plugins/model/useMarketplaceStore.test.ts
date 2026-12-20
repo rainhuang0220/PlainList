@@ -197,3 +197,47 @@ it('retrying one widget does not discard other manifests still loading', async (
     ]);
   } finally { vi.unstubAllGlobals(); }
 });
+
+describe('resume from the failed read after a committed change', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    vi.resetAllMocks();
+    vi.stubGlobal('window', { location: { origin: 'https://app.invalid', protocol: 'https:' } });
+    vi.stubGlobal('document', { documentElement: { style: { setProperty: vi.fn() } } });
+    vi.stubGlobal('requestAnimationFrame', vi.fn());
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('rebuilds navigation on subscription retry without a second install', async () => {
+    const store = useMarketplaceStore();
+    api.get.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce([
+      { pluginId: 'demo', category: 'widget', enabled: true },
+    ]).mockResolvedValueOnce({ widgetUrl: '/widget/demo/' });
+    await store.install('demo');
+    expect(store.pluginsError).toBeTruthy();
+    await store.loadMyPlugins();
+    expect(store.installedWidgets[0]?.widgetUrl).toBe('https://app.invalid/widget/demo/');
+    expect(api.post).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the prior palette until the saved theme can be resolved, retrying the resource only', async () => {
+    const store = useMarketplaceStore();
+    const original = { ...store.themeVars };
+    const night = { ...original, '--bg': '#000' };
+    store.previewTheme('night', night);
+    api.get.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ themes: [] })
+      .mockResolvedValueOnce({ themes: [{ id: 'night', vars: night }] });
+    await store.saveTheme('night');
+    expect(store.themeError).toBeTruthy();
+    expect(store.themeVars).toEqual(original);
+    expect(store.activeThemeId).toBe('default');
+    expect(store.previewing).toBe(false);
+    await store.retryTheme();
+    expect(store.themeError).toBeTruthy();
+    await store.retryTheme();
+    expect(store.themeError).toBeNull();
+    expect(store.activeThemeId).toBe('night');
+    expect(store.themeVars).toEqual(night);
+    expect(api.post).toHaveBeenCalledTimes(1);
+  });
+});

@@ -61,7 +61,7 @@ test('Focus Bay freezes a manual pause, ignores clean frames, and releases camer
   assert.equal(await p.textContent('#statBest'), '5s');
   await p.click('#endBtn');
   assert.deepEqual(await p.evaluate(() => [window.stops, window.count(), document.querySelector('video').srcObject === null]), [1, 0, true]);
-  const [history] = await p.evaluate(() => JSON.parse(localStorage.pl_focus_bay_history));
+  const [history] = await p.evaluate(() => JSON.parse(localStorage['pl_focus_bay_history:standalone']));
   assert.deepEqual([history.focusMs, history.longestStreakMs, history.totalMs], [5000, 5000, 5000]);
   await p.click('#camBtn');
   await p.click('#startBtn');
@@ -81,4 +81,29 @@ test('Focus Bay auto-resumes only detection pauses and starts a fresh streak', a
   assert.equal(await p.textContent('#statPickups'), '1');
   await p.click('#endBtn');
   assert.equal(await p.evaluate(() => window.count()), 0);
+});
+
+test('Focus Bay isolates old records and binds sessions across A, B, A and reload', async t => {
+  const p = await session(t);
+  await p.click('#endBtn');
+  await p.evaluate(() => {
+    localStorage.pl_focus_bay_history = localStorage['pl_focus_bay_history:standalone'];
+  });
+  async function show(owner) {
+    await p.goto('https://focus.invalid/#pl-scope=' + owner.repeat(64));
+    await p.reload();
+    return p.textContent('#histMeta');
+  }
+  assert.equal(await show('a'), '');
+  assert.equal(await p.isVisible('#legacy'), true);
+  await p.click('#camBtn');
+  await p.click('#startBtn');
+  await p.evaluate(() => window.frame(5, false));
+  await p.click('#endBtn');
+  assert.equal(await show('b'), '');
+  assert.equal(await show('a'), '1 条');
+  p.once('dialog', d => d.accept());
+  await p.click('#clearLegacy');
+  assert.equal(await p.evaluate(() => localStorage.getItem('pl_focus_bay_history')), null);
+  assert.equal(await show('a'), '1 条');
 });

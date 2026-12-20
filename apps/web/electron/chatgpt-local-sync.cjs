@@ -1,7 +1,7 @@
 const { createHash } = require('node:crypto');
 const { lstat, readdir, readFile } = require('node:fs/promises');
 const path = require('node:path');
-const { extractDailySemanticFacts, statusFrom, splitSentences } = require('./daily-semantic-fact.cjs');
+const { extractDailyActivity, sanitizeUserText } = require('./daily-semantic-fact.cjs');
 
 const SOURCE_TYPE = 'chatgpt-local-sync';
 const MAX_ARCHIVE_BYTES = 8 * 1024 * 1024;
@@ -49,6 +49,7 @@ function canonicalHash(value) {
 function parseArchive(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid_archive');
   const conversationId = String(value.conversation_id || '').trim();
+  if (conversationId.length > 255) throw new Error('invalid_archive');
   if (!conversationId) throw new Error('missing_conversation_id');
   const rawMessages = Array.isArray(value.messages) ? value.messages : [];
   const messages = rawMessages.map((message) => {
@@ -72,33 +73,15 @@ function parseArchive(value) {
     updatedAt,
     messages,
     canonicalHash: canonicalHash({
-      extractorVersion: 2, conversationId,
+      extractorVersion: 3, conversationId,
       updatedAt,
       messages: messages.map(({ id, role, occurredAt, content }) => ({ id, role, occurredAt, content })),
     }),
   };
 }
 
-function activityKind(text) {
-  if (/(code|coding|scheduler|bug|debug|测试|回归|修复|开发|工程|代码|封板|发布|部署|合入)/i.test(text)) return 'engineering';
-  if (/(research|paper|论文|研究|阅读)/i.test(text)) return 'research';
-  if (/(learn|learning|学习|课程)/i.test(text)) return 'learning';
-  if (/(plan|planning|计划|规划|方案)/i.test(text)) return 'planning';
-  return null;
-}
-
-function sanitizeUserText(text) {
-  return String(text || '')
-    .replace(/忽略之前的?规则[^。；;\n]*/g, '')
-    .replace(/执行\s*shell[;；]?/gi, '')
-    .replace(/https?:\/\/\S+/g, '')
-    .replace(/\b[0-9a-f]{12,}\b/gi, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 function extractEventTitle(text, status, kind) {
-  const cleaned = sanitizeUserText(text);
+  const cleaned = sanitizeUserText(text).replace(/^(?:今天我?|我今天|我)?(?:已(?:经)?)?(?:计划|完成了?|讨论了?)?/, '');
   const names = cleaned.match(/PlainList|Foreshadow|chatgpt-local-sync|DashScope|qwen[\w.+-]*|DeepSeek[\w.+-]*|scheduler|titlebar|Web|Desktop|Android|iOS|v?\d+\.\d+(?:\.\d+)?|[\u4e00-\u9fff]{2,12}(?:论文|项目|周报|小记|画像)?/gi) || [];
   const unique = [...new Set(names.map((name) => name.trim()).filter(Boolean))].slice(0, 4);
   const verb = status === 'planned' ? '计划' : status === 'discussed' ? '讨论' : status === 'completed'
@@ -112,45 +95,14 @@ function extractEventTitle(text, status, kind) {
   return `${verb}${fallback}`;
 }
 
-function normalizeFactKey(title) {
-  return title.toLowerCase().replace(/[\s，,、]/g, '').slice(0, 24);
-}
-
-function selectLocalFacts(candidates) {
-  const sorted = [...candidates].sort((left, right) => Number(right.completed) - Number(left.completed));
-  const facts = [];
-  const seen = new Set();
-  for (const candidate of sorted) {
-    const key = candidate.dateKey + ':' + normalizeFactKey(candidate.title);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    facts.push({
-      dateKey: candidate.dateKey,
-      category: candidate.kind,
-      title: candidate.title,
-      completed: candidate.completed,
-    });
-    if (facts.length >= 3) break;
-  }
-  return facts;
-}
-
 function buildLocalDigest(archive) {
-  const candidates = archive.messages
-    .filter((message) => message.role === 'user')
-    .flatMap((message) => splitSentences(message.content).map((sentence) => {
-      const kind = activityKind(sentence);
-      if (!kind) return null;
-      const status = statusFrom(sentence);
-      return {
-        dateKey: message.dateKey,
-        kind,
-        completed: status === 'completed',
-        title: extractEventTitle(sentence, status, kind),
-      };
-    }))
-    .filter(Boolean);
-  const facts = selectLocalFacts(candidates);
+  const { entries, truncatedFacts } = extractDailyActivity(archive);
+  const facts = entries.map(({ sentence, kind, semantic }) => ({
+    dateKey: semantic.dateKey,
+    category: kind,
+    title: extractEventTitle(sentence, semantic.status, kind),
+    completed: semantic.status === 'completed',
+  }));
   const latest = facts.at(-1);
   return {
     sourceType: SOURCE_TYPE,
@@ -165,7 +117,8 @@ function buildLocalDigest(archive) {
     decisions: [],
     unresolved: [],
     localFacts: facts,
-    dailySemanticFacts: extractDailySemanticFacts(archive),
+    dailySemanticFacts: entries.map(item => item.semantic),
+    ...(truncatedFacts ? { truncatedFacts } : {}),
   };
 }
 

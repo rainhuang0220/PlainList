@@ -9,9 +9,7 @@
       <article class="weekly-block">
         <h3>{{ t('week.page.previous', '上周回顾') }}</h3>
         <p v-if="previousRange" class="weekly-range">{{ previousRange }}</p>
-        <!-- The renderer escapes all input before adding a narrow Markdown allowlist. -->
-        <!-- eslint-disable-next-line vue/no-v-html -->
-        <div v-if="previousHtml" class="weekly-prose" v-html="previousHtml" />
+        <MarkdownReader v-if="previous?.narrativeMarkdown" class="weekly-prose" :text="previous.narrativeMarkdown" />
         <p v-else class="weekly-muted">
           {{ previousMissingCopy }}
         </p>
@@ -21,8 +19,7 @@
         <h3>{{ t('week.page.current', '本周进展') }}</h3>
         <p v-if="currentRange" class="weekly-range">{{ currentRange }}</p>
         <p v-if="updatingNotice" class="weekly-banner">{{ updatingNotice }}</p>
-        <!-- eslint-disable-next-line vue/no-v-html -->
-        <div v-if="currentHtml" class="weekly-prose" v-html="currentHtml" />
+        <MarkdownReader v-if="current?.narrativeMarkdown" class="weekly-prose" :text="current.narrativeMarkdown" />
         <p v-else-if="isMonday" class="weekly-muted">
           {{ t('week.page.monday_open', '本周刚开始。完成的一天会从明天起出现在这里。') }}
         </p>
@@ -64,7 +61,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { WeeklyReviewPage, WeeklySummaryResponse } from '@plainlist/shared';
-import { renderSafeMarkdown } from '@/features/chatgpt-activity/safeMarkdown';
+import MarkdownReader from '@/features/chatgpt-activity/MarkdownReader.vue';
 import { useI18nStore } from '@/shared/i18n/useI18nStore';
 
 const props = defineProps<{
@@ -106,13 +103,6 @@ const nextFocus = computed(() => {
   const fromPrevious = isMonday.value ? (previous.value?.content?.nextFocus ?? []) : [];
   return [...fromCurrent, ...fromPrevious].filter((item, index, list) => list.indexOf(item) === index);
 });
-
-const previousHtml = computed(() => previous.value?.narrativeMarkdown
-  ? renderSafeMarkdown(previous.value.narrativeMarkdown)
-  : '');
-const currentHtml = computed(() => current.value?.narrativeMarkdown
-  ? renderSafeMarkdown(current.value.narrativeMarkdown)
-  : '');
 
 function formatRange(start?: string, end?: string) {
   if (!start || !end) return '';

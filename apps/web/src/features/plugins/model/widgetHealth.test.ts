@@ -8,7 +8,7 @@ it('does not load another service occupying the configured local widget port', a
   vi.stubGlobal('isSecureContext', true);
   vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: vi.fn() } });
   const fetch = vi.fn().mockResolvedValueOnce(Response.json({ ok: true }))
-    .mockResolvedValueOnce(Response.json({ widget: 'focus-bay' }));
+    .mockResolvedValueOnce(Response.json({ widget: 'focus-bay', accountScopes: 1 }));
   vi.stubGlobal('fetch', fetch);
   const check = () => checkWidget('focus-bay', 'http://127.0.0.1:8800', signal);
   await expect(check()).rejects.toThrow('8800');
@@ -43,7 +43,7 @@ it('rejects a remote or incompatible Focus Bay before any camera request', async
 it('supports the local service configured on another port after checking its marker', async () => {
   vi.stubGlobal('isSecureContext', true);
   vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: vi.fn() } });
-  const fetch = vi.fn().mockResolvedValue(Response.json({ widget: 'focus-bay' }));
+  const fetch = vi.fn().mockResolvedValue(Response.json({ widget: 'focus-bay', accountScopes: 1 }));
   vi.stubGlobal('fetch', fetch);
   await checkWidget('focus-bay', 'http://127.0.0.1:8801', signal);
   expect(fetch.mock.calls[0][0]).toEqual('http://127.0.0.1:8801/plainlist-ready');

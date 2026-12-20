@@ -19,13 +19,16 @@ vi.mock('@/shared/notifications', () => ({
   }),
 }));
 
+import { useAuthStore } from '@/features/auth/model/useAuthStore';
 import { usePlansStore } from '@/features/plans/model/usePlansStore';
 import { useChecksStore } from './useChecksStore';
 
 describe('useChecksStore setCheck', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
     setActivePinia(createPinia());
+    api.get.mockResolvedValueOnce({});
+    await useChecksStore().fetchRange('2026-08-12', '2026-08-12');
   });
 
   it('applies returned CheckDayState after successful PUT', async () => {
@@ -104,9 +107,11 @@ describe('cell ownership and ordering', () => {
   const day = '2026-08-12';
   const checked = { done: true, actualMinutes: 40 };
   const undone = { done: false, actualMinutes: null };
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.resetAllMocks();
     setActivePinia(createPinia());
+    api.get.mockResolvedValueOnce({});
+    await useChecksStore().fetchRange('2026-08-12', '2026-08-12');
   });
 
   it.each([true, false])('serializes a delayed first write (fails %s) and protects last intent from stale reads', async fails => {
@@ -178,5 +183,109 @@ describe('cell ownership and ordering', () => {
     release();
     await last;
     expect(store.checks).toEqual({});
+  });
+});
+
+describe('check read coverage', () => {
+  const day = '2026-12-31', next = '2027-01-01';
+  const done = { done: true, actualMinutes: 45 };
+  beforeEach(() => {
+    vi.resetAllMocks();
+    setActivePinia(createPinia());
+  });
+
+  it('never treats an unread, cold loading or failed day as an empty baseline', async () => {
+    const store = useChecksStore();
+    const blocked = async () => {
+      expect(store.canWrite(day)).toBe(false);
+      await expect(store.setCheck(1, day, done)).rejects.toThrow('重新读取');
+      await expect(store.toggle(1, day)).rejects.toThrow('重新读取');
+      expect(store.checks).toEqual({});
+      expect(api.put).not.toHaveBeenCalled();
+    };
+    expect(store.rangeStatus(day, day).state).toBe('unread');
+    await blocked();
+    let reject!: (reason: Error) => void;
+    api.get.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    const reading = store.fetchMonth(2026, 12);
+    expect(store.rangeStatus(day, day).state).toBe('loading');
+    await blocked();
+    reject(new Error('503'));
+    await expect(reading).rejects.toThrow('503');
+    expect(store.rangeStatus(day, day)).toMatchObject({ state: 'failed', hasData: false, updatedAt: null });
+    await blocked();
+    api.get.mockResolvedValueOnce({});
+    await store.fetchRange(day, day);
+    expect(store.canWrite(day)).toBe(true);
+    expect(store.rangeStatus('2026-12-01', day).state).toBe('failed');
+  });
+
+  it('keeps the cached timestamp on a failed refresh, then ignores a superseded failure', async () => {
+    const store = useChecksStore();
+    api.get.mockResolvedValueOnce({ 1: { [day]: done } }).mockRejectedValueOnce(new Error('503'));
+    await store.fetchRange(day, next);
+    const cached = store.rangeStatus(day, next).updatedAt;
+    expect(cached).toBeTypeOf('number');
+    await expect(store.fetchRange(day, next)).rejects.toThrow('503');
+    expect(store.rangeStatus(day, next)).toMatchObject({ state: 'stale', hasData: true, updatedAt: cached });
+    expect(store.getActualMinutes(1, day)).toBe(45);
+    await expect(store.toggle(1, day)).rejects.toThrow();
+    let reject!: (reason: Error) => void;
+    api.get.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; })).mockResolvedValueOnce({});
+    const late = store.fetchRange(day, next);
+    expect(store.canWrite(day)).toBe(false);
+    await store.fetchRange(day, day);
+    reject(new Error('late'));
+    await expect(late).rejects.toThrow('late');
+    expect(store.rangeStatus(day, day).state).toBe('ready');
+    expect(store.rangeStatus(next, next).state).toBe('stale');
+    expect(store.isChecked(1, day)).toBe(false);
+    expect(api.put).not.toHaveBeenCalled();
+  });
+
+  it('keeps a failed newer day read stale when an older year arrives, then clears coverage on logout', async () => {
+    const store = useChecksStore();
+    let finish!: () => void;
+    api.get.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ 1: { [day]: done } });
+    })).mockRejectedValueOnce(new Error('503'));
+    const year = store.fetchRange('2026-01-01', day);
+    await expect(store.fetchRange(day, day)).rejects.toThrow('503');
+    finish();
+    await year;
+    expect(store.rangeStatus(day, day).state).toBe('stale');
+    expect(store.canWrite('2026-12-30')).toBe(true);
+    store.clear();
+    expect(store.rangeStatus(day, day).state).toBe('unread');
+    expect(store.canWrite('2026-12-30')).toBe(false);
+  });
+
+  it('handles sparse multi-year ranges and an intervening failed leap day without losing either side', async () => {
+    const store = useChecksStore();
+    api.get.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({});
+    await store.fetchRange(day, '9999-12-31');
+    await expect(store.fetchRange('2028-02-29', '2028-02-29')).rejects.toThrow();
+    expect(store.rangeStatus(day, '2028-02-28').state).toBe('ready');
+    expect(store.rangeStatus('2028-03-01', '9999-12-31').state).toBe('ready');
+    expect(store.rangeStatus(day, '9999-12-31').state).toBe('stale');
+    await store.fetchRange('2028-02-28', '2028-03-01');
+    expect(store.rangeStatus(day, '9999-12-31').state).toBe('ready');
+    expect(store.rangeStatus('2026-12-30', next).state).toBe('unread');
+  });
+
+  it('isolates the baseline and pending responses when a session changes in the same Pinia', async () => {
+    const store = useChecksStore();
+    let finish!: () => void;
+    api.get.mockResolvedValueOnce({}).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ 1: { [day]: done } });
+    }));
+    await store.fetchRange(day, next);
+    const pending = store.fetchRange(day, next);
+    useAuthStore().sessionVersion++;
+    finish();
+    await pending;
+    expect(store.rangeStatus(day, next).state).toBe('unread');
+    expect(store.checks).toEqual({});
+    await expect(store.toggle(1, day)).rejects.toThrow();
   });
 });

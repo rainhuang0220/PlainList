@@ -260,6 +260,11 @@ export async function updatePlan(user: AuthenticatedUser, planIdInput: unknown, 
   values.push(id, user.id);
   return withTransaction(async db => {
     const previous = await lockPlan(db, user, id);
+    // Both type changes and check-ins lock the same plan row. Check the
+    // current count inside that lock, including days with recorded minutes.
+    if (input.type !== undefined && input.type !== previous.type && previous.checkedDays) {
+      throw serviceError(409, '该计划已有打卡或时长记录。更改类型会影响历史统计，请保留原计划并另建一项。');
+    }
     const [result] = await db.query<ResultSetHeader>(
       `UPDATE plans SET ${fields.join(', ')} WHERE id = ? AND user_id = ? AND deleted_at IS NULL AND stopped_from IS NULL`,
       values,

@@ -10,15 +10,18 @@
         class="day-task-menu"
         :style="menuStyle"
         :role="panel === 'actions' ? 'menu' : 'dialog'"
+        :aria-busy="saving"
         :aria-label="t('calendar.more', '更多操作')"
         @click.stop
         @contextmenu.prevent
       >
+        <p v-if="error" role="alert" class="day-task-menu-hint">{{ error }}</p>
         <template v-if="panel === 'actions'">
           <button
             type="button"
             class="day-task-menu-item"
             role="menuitem" data-initial-focus
+            :disabled="saving"
             @click="emitToggle"
           >
             {{ toggleLabel }}
@@ -27,6 +30,7 @@
             type="button"
             class="day-task-menu-item"
             role="menuitem"
+            :disabled="saving"
             @click="openMinutesPanel"
           >
             {{ t('calendar.makeup.set_minutes', '设置/修改时长') }}
@@ -43,6 +47,7 @@
               :key="preset"
               type="button"
               class="day-task-menu-preset"
+              :disabled="saving"
               :class="{ active: Number(minutesInput) === preset }"
               @click="minutesInput = String(preset); minutesInvalid = false"
             >
@@ -57,6 +62,7 @@
           </p>
           <input
             ref="minutesInputEl"
+            :readonly="saving"
             :aria-label="t('calendar.makeup.minutes_label', '实际时长（分钟）')"
             aria-describedby="calendar-minutes-hint"
             :aria-invalid="minutesInvalid"
@@ -71,10 +77,10 @@
             @keydown.enter.prevent="confirmMinutes"
           />
           <div class="day-task-menu-row">
-            <button type="button" class="day-task-menu-btn ghost" @click="panel = 'actions'">
+            <button type="button" class="day-task-menu-btn ghost" :disabled="saving" @click="panel = 'actions'">
               {{ t('common.back', '返回') }}
             </button>
-            <button type="button" class="day-task-menu-btn" @click="confirmMinutes">
+            <button type="button" class="day-task-menu-btn" :disabled="saving" @click="confirmMinutes">
               {{ t('common.confirm', '确认') }}
             </button>
           </div>
@@ -95,6 +101,8 @@ const MENU_WIDTH = 220
 
 const props = defineProps({
   open: { type: Boolean, default: false },
+  saving: { type: Boolean, default: false },
+  error: { type: String, default: '' },
   x: { type: Number, default: 0 },
   y: { type: Number, default: 0 },
   done: { type: Boolean, default: false },
@@ -235,15 +243,6 @@ watch(
   (open) => {
     if (open) resetPanel()
     else unbindViewport()
-  },
-)
-
-watch(
-  () => props.defaultMinutes,
-  () => {
-    if (props.open && panel.value === 'minutes') {
-      minutesInput.value = props.defaultMinutes != null ? String(props.defaultMinutes) : ''
-    }
   },
 )
 

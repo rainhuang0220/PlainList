@@ -31,11 +31,14 @@ function scanResult(library, scan, bootstrapWindow, scanId) {
       skippedArchives.push({ conversationId: archive.conversationId, hash: archive.canonicalHash, updatedAt: archive.updatedAt, skip: true });
     }
   }
+  const codes = scan.issues.map(issue => issue.code);
+  if (eligible.some(item => item.digest.truncatedFacts)) codes.push('facts_truncated');
+  const unavailable = scan.issues.some(issue => issue.code === 'directory_unavailable') && !scan.archives.length;
   return {
-    status: scan.issues.some((issue) => issue.retryable) ? 'unavailable' : 'enabled',
-    scanId, checked: scan.archives.length, changed: eligible.length,
-    skipped: detected.unchanged.length + skippedArchives.length, bootstrap,
-    issues: scan.issues.map((issue) => issue.code), digests: eligible, skippedArchives,
+    status: unavailable ? 'unavailable' : 'enabled',
+    scanId, checked: scan.archives.length + scan.issues.length, changed: eligible.length,
+    skipped: detected.unchanged.length + skippedArchives.length + scan.issues.length, bootstrap,
+    issues: [...new Set(codes)], digests: eligible, skippedArchives,
   };
 }
 
@@ -54,6 +57,7 @@ function checkpoint(library, completed, summary, bootstrapComplete) {
   library.lastSyncAt = now;
   if (bootstrapComplete) library.bootstrapComplete = true;
   library.lastResult = {
+    issues: summary.issues ?? [],
     checked: Number(summary.checked || 0), changed: Number(summary.changed || 0), skipped: Number(summary.skipped || 0),
     activities: Number(summary.activities || 0), processed: Number(summary.processed || 0), journalDays: Number(summary.journalDays || 0),
     dateFrom: summary.dateFrom ? String(summary.dateFrom) : null, dateTo: summary.dateTo ? String(summary.dateTo) : null,
@@ -130,7 +134,7 @@ function createChatgptSyncSession({
       guard();
       const state = await read();
       const session = guard();
-      const value = operation(state.accounts, session);
+      const value = operation(state.accounts, session, state);
       if (save) await write(state, guard);
       guard();
       return value;
@@ -146,10 +150,15 @@ function createChatgptSyncSession({
     current(ticket);
     retireLibrary();
     const revision = active.revision;
-    const library = await access(ticket, (accounts, { owner }) => {
+    const library = await access(ticket, (accounts, { owner }, state) => {
       const next = change(accounts[owner]);
-      if (next) accounts[owner] = next;
-      else delete accounts[owner];
+      if (next) {
+        accounts[owner] = next;
+        delete state.pendingDisconnect?.[owner];
+      } else {
+        delete accounts[owner];
+        (state.pendingDisconnect ??= {})[owner] = true;
+      }
       return next;
     }, { save: true });
     if (current(ticket).revision === revision) observe(library, ticket);
@@ -180,13 +189,20 @@ function createChatgptSyncSession({
     disable(ticket) {
       return updateLibrary(ticket, () => null);
     },
+    confirmDisconnect(ticket) {
+      return access(ticket, (_, { owner }, state) => {
+        delete state.pendingDisconnect?.[owner];
+      }, { save: true });
+    },
     async scan(ticket, bootstrapWindow = 'all') {
       const { revision } = current(ticket);
-      const library = await access(ticket, (accounts, { owner }) => accounts[owner]);
+      const { library, pendingDisconnect } = await access(ticket, (accounts, { owner }, state) => ({
+        library: accounts[owner], pendingDisconnect: Boolean(state.pendingDisconnect?.[owner]),
+      }));
       const session = current(ticket);
       if (session.revision !== revision) throw new Error('Desktop library changed');
       if (!library || library.paused) {
-        return { status: publicStatus(library).status, checked: 0, changed: 0, skipped: 0, digests: [] };
+        return { status: publicStatus(library).status, pendingDisconnect, checked: 0, changed: 0, skipped: 0, digests: [] };
       }
       observe(library, ticket);
       session.scan?.controller.abort();
@@ -194,6 +210,11 @@ function createChatgptSyncSession({
       session.scan = request;
       const result = await scan(library.rootPath, request.controller.signal);
       current(ticket, request.id);
+      // Deleting a watched directory can deliver a rename without an error.
+      // Do not keep watching an inode that the replacement folder won't use.
+      if (result.issues.some(issue => issue.code === 'directory_unavailable' && issue.path === path.join(library.rootPath, 'JSON'))) {
+        session.watcher?.unavailable?.();
+      }
       return scanResult(library, result, bootstrapWindow, request.id);
     },
     acknowledge(ticket, completed, summary, options) {

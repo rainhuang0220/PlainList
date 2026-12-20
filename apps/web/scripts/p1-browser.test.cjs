@@ -182,7 +182,7 @@ test('Focus Bay checks readiness before iframe load and revokes video access on 
   });
   let healthy = false;
   await p.route('http://127.0.0.1:8801/**', route => route.request().url().endsWith('/plainlist-ready')
-    ? route.fulfill({ headers: { 'access-control-allow-origin': '*' }, json: { widget: healthy ? 'focus-bay' : 'other' } })
+    ? route.fulfill({ headers: { 'access-control-allow-origin': '*' }, json: { accountScopes: 1, widget: healthy ? 'focus-bay' : 'other' } })
     : route.fulfill({ contentType: 'text/html', body: '<h1>Focus Bay</h1>' }));
   await p.addInitScript(() => {
     window.calls = [];

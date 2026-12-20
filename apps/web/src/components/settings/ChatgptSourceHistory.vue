@@ -25,6 +25,7 @@
   </details>
 </template>
 <script setup lang="ts">
+import { businessNow } from '@/shared/clock/businessTime';
 import { ref } from 'vue';
 import { toDateKey } from '@plainlist/shared';
 import { useChatgptActivityStore, type ChatgptSourceDay } from '@/features/chatgpt-activity/useChatgptActivityStore';
@@ -43,7 +44,7 @@ let request = 0;
 
 function toggle(event: Event) {
   if (!(event.currentTarget as HTMLDetailsElement).open || saving.value) return;
-  date.value ||= activity.connection.latestJournalDate || toDateKey(new Date());
+  date.value ||= activity.connection.latestJournalDate || toDateKey(businessNow());
   void load();
 }
 

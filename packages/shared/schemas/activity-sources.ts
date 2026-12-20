@@ -21,6 +21,12 @@ export const activitySourceEnvelopeSchema = z.object({
 
 export const appendActivityDigestSchema = z.object({
   sourceType: z.enum(['chatgpt-explicit-digest', 'chatgpt-local-sync']).optional(),
+  batch: z.object({
+    uploadId: z.string().regex(/^[0-9a-f]{64}$/),
+    index: z.number().int().min(0),
+    count: z.number().int().min(2).max(512),
+  }).strict().refine(value => value.index < value.count).optional(),
+  truncatedFacts: z.number().int().positive().optional(),
   sourceExternalId: z.string().trim().min(1).max(255),
   idempotencyKey: z.string().trim().min(8).max(128),
   dateKey: dateKeySchema,
@@ -47,7 +53,7 @@ export const appendActivityDigestSchema = z.object({
     dateKey: dateKeySchema,
     occurredAt: z.string().datetime({ offset: true }).optional(),
     sourceConversationId: z.string().trim().min(1).max(255).optional(),
-  }).strict()).max(8).optional(),
+  }).strict()).max(20).optional(),
   candidateGoalRelations: z.array(z.object({ goalId: z.number().int().positive(), relation: z.enum(['primary', 'supporting', 'exploration', 'neutral']) })).max(8).default([]),
 }).strict();
 

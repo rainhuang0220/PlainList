@@ -103,6 +103,7 @@
             :key="tab.key"
             type="button"
             class="dhp-chart-btn"
+            :aria-pressed="chartMode === tab.key"
             :class="{ active: chartMode === tab.key }"
             :disabled="tab.key === 'radar' && !radarEnabled"
             :title="tab.key === 'radar' && !radarEnabled
@@ -165,6 +166,7 @@ import { usePlansStore } from '@/features/plans/model/usePlansStore'
 import { useI18nStore } from '@/shared/i18n/useI18nStore'
 
 const props = defineProps({
+  active: { type: Boolean, default: true },
   scope: { type: String, required: true },
   scopeKey: { type: String, required: true },
   from: { type: String, required: true },
@@ -187,27 +189,25 @@ const mergeLabel = ref('')
 const expanded = ref(false)
 let chartInst = null
 
-async function toggleExpanded() {
+function toggleExpanded() {
   expanded.value = !expanded.value
   if (!expanded.value) {
     clearSelection()
     disposeChart()
-    return
   }
-  await nextTick()
-  ensureChart()
 }
 
 const prefs = computed(() => prefsStore.getPrefs(props.scope, props.scopeKey))
 
-const totals = computed(() =>
-  collectDurationTotals({
+const totals = computed(previous => {
+  if (props.active === false && previous) return previous
+  return collectDurationTotals({
     plans: plansStore.plans,
     checks: checksStore.checks,
     from: props.from,
     to: props.to,
-  }),
-)
+  })
+})
 const stats = computed(() => applyDurationPrefs(totals.value, prefs.value))
 
 const radarEnabled = computed(() => stats.value.hourRows.length >= 3)
@@ -445,6 +445,7 @@ function ensureChart() {
   if (chartInst && chartInst.getDom() !== chartEl.value) {
     disposeChart()
   }
+  if (props.active === false || !chartEl.value.clientWidth || !chartEl.value.clientHeight) return
   if (!chartInst) {
     chartInst = echarts.init(chartEl.value, null, { renderer: 'svg' })
   }
@@ -453,7 +454,7 @@ function ensureChart() {
 }
 
 function resizeChart() {
-  chartInst?.resize()
+  if (expanded.value && props.active !== false && chartEl.value?.clientWidth) chartInst?.resize()
 }
 
 function onThemeChanged() {
@@ -472,7 +473,7 @@ watch(
 )
 
 watch(
-  () => [stats.value.hourRows, chartMode.value, prefs.value, expanded.value],
+  () => [stats.value.hourRows, chartMode.value, prefs.value, expanded.value, props.active],
   async () => {
     if (!expanded.value) {
       disposeChart()
@@ -693,5 +694,12 @@ onBeforeUnmount(() => {
 }
 .dhp-chip-x {
   opacity: .55;
+}
+@media (max-width: 768px), (pointer: coarse) {
+  .dhp button { min-height: 44px; min-width: 44px; }
+  .dhp-chart-switch { flex-wrap: wrap; }
+  .dhp-row-main { min-width: 0; }
+  .dhp-chip, .dhp-row-name { max-width: 100%; overflow-wrap: anywhere; }
+  .dhp-action, .dhp-chart-btn, .dhp-merge-btn { font-size: .8rem; }
 }
 </style>

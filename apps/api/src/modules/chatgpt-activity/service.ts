@@ -1,5 +1,5 @@
 import {
-  chatgptActivityProgressSchema, syncStateSchema,
+  archiveIssueSchema, chatgptActivityProgressSchema, syncStateSchema,
   chatgptActivityReconcileSchema,
   dateKeySchema, createReviewClock, normalizeWeekStart, shiftDateKey, reviewWindowFor,
   DEFAULT_HISTORICAL_START_DATE,
@@ -7,6 +7,7 @@ import {
   type ChatgptActivityConnectionView,
   type ChatgptConnectionDisplayState,
 } from '@plainlist/shared';
+import { decodeJson } from '../../db/json';
 import { withTransaction } from '../../db/transaction';
 import { env } from '../../config/env';
 import { invalidateReviewDates } from '../reviews/invalidateReviewDates';
@@ -15,7 +16,7 @@ import { resolveAiConfigForUser } from '../ai-intake/settings';
 import { aiProviderConfigured, chatComplete } from '../ai-shared/llm';
 import { composeDailyJournal, type DailyFallbackReason } from './dailyCompose';
 import { normalizeDailyFacts } from './dailyNormalize';
-import { isCompleteSemanticFact } from './semanticFact';
+import { assertedSummary, isCompleteSemanticFact } from './semanticFact';
 import {
   DAILY_JOURNAL_SOURCE_VERSION,
   renderChatgptDailyJournal,
@@ -71,42 +72,67 @@ async function journalStats(userId: number) {
   };
 }
 
-async function upsertConnection(
-  userId: number,
-  input: {
-    syncState?: 'processing' | 'complete' | 'partial';
-    checked: number;
-    changed: number;
-    skipped: number;
-    processed?: number;
-    historicalBootstrap?: boolean;
-    bootstrapComplete?: boolean;
-  },
-) {
-  const processed = input.processed ?? input.changed;
+// Only an explicit library transition may advance the generation. MySQL
+// evaluates assignments left to right, so the comparison key is updated last.
+async function transitionConnection(userId: number, state: 'enabled' | 'paused' | 'disabled', generation: number) {
   await pool.query(
-    `INSERT INTO chatgpt_activity_connections
-      (user_id, source_type, connection_status, last_synced_at, checked_count, changed_count, skipped_count, sync_state)
-     VALUES (?, 'chatgpt-local-sync', 'connected', IF(? = 'processing', NULL, CURRENT_TIMESTAMP(3)), ?, ?, ?, ?)
-     ON DUPLICATE KEY UPDATE connection_status = 'connected', sync_state = VALUES(sync_state),
-       last_synced_at = COALESCE(VALUES(last_synced_at), last_synced_at),
-       checked_count = VALUES(checked_count), changed_count = VALUES(changed_count), skipped_count = VALUES(skipped_count)`,
-    [userId, input.syncState ?? null, input.checked, processed, input.skipped, input.syncState ?? null],
+    `INSERT INTO chatgpt_activity_connections (user_id, source_type, connection_status, sync_state, generation)
+     VALUES (?, 'chatgpt-local-sync', ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       connection_status = IF(generation < VALUES(generation), VALUES(connection_status), connection_status),
+       sync_state = IF(generation < VALUES(generation), VALUES(sync_state), sync_state),
+       issue_codes = IF(generation < VALUES(generation), NULL, issue_codes),
+       report_sequence = IF(generation < VALUES(generation), 0, report_sequence),
+       generation = GREATEST(generation, VALUES(generation))`,
+    [userId, state === 'enabled' ? 'connected' : state === 'paused' ? 'paused' : 'unavailable',
+      state === 'enabled' ? 'processing' : state, generation],
   );
 }
 
 export async function reportChatgptActivityProgress(user: AuthenticatedUser, payload: unknown) {
   const input = chatgptActivityProgressSchema.parse(payload);
-  if ('checked' in input) {
-    await upsertConnection(user.id, input);
-  } else {
-    // A failed scan is not a successful scan of zero conversations.
-    const status = input.syncState === 'paused' ? 'paused' : 'unavailable';
+  if (input.generation && !('sequence' in input)) {
+    if (input.syncState !== 'enabled' && input.syncState !== 'paused' && input.syncState !== 'disabled') {
+      throw Object.assign(new Error('invalid connection transition'), { status: 400 });
+    }
+    await transitionConnection(user.id, input.syncState, input.generation);
+  } else if ('sequence' in input && input.sequence && input.generation) {
+    if (input.syncState === 'paused' || input.syncState === 'disabled') {
+      throw Object.assign(new Error('invalid progress state'), { status: 400 });
+    }
+    const counters = 'checked' in input;
+    const state = input.syncState ?? 'complete';
     await pool.query(
-      `INSERT INTO chatgpt_activity_connections (user_id, source_type, connection_status, sync_state)
-       VALUES (?, 'chatgpt-local-sync', ?, ?)
-       ON DUPLICATE KEY UPDATE connection_status = VALUES(connection_status), sync_state = VALUES(sync_state)`,
-      [user.id, status, input.syncState],
+      `UPDATE chatgpt_activity_connections SET sync_state = ?, issue_codes = ?, report_sequence = ?
+         ${counters ? ', checked_count = ?, changed_count = ?, skipped_count = ?' : ''}
+         ${counters && state !== 'processing' ? ', last_synced_at = CURRENT_TIMESTAMP(3)' : ''}
+       WHERE user_id = ? AND source_type = 'chatgpt-local-sync' AND connection_status = 'connected'
+         AND generation = ? AND report_sequence < ?`,
+      [state, JSON.stringify(input.issues ?? []), input.sequence,
+        ...(counters ? [input.checked, input.processed ?? input.changed, input.skipped] : []),
+        user.id, input.generation, input.sequence],
+    );
+  } else {
+    // Legacy clients cannot prove a resume. Allow their initial reports, but
+    // never allow an unordered batch to reverse a pause, disconnect or upgrade.
+    const control = input.syncState === 'paused' || input.syncState === 'disabled';
+    const accept = control ? "generation = 0 AND COALESCE(sync_state, '') <> 'disabled'"
+      : "generation = 0 AND connection_status <> 'paused' AND COALESCE(sync_state, '') NOT IN ('paused','disabled')";
+    const state = input.syncState ?? 'complete';
+    const status = state === 'paused' ? 'paused' : state === 'disabled' ? 'unavailable' : 'connected';
+    const counters = 'checked' in input;
+    await pool.query(
+      `INSERT INTO chatgpt_activity_connections (user_id, source_type, connection_status, sync_state
+         ${counters ? ', checked_count, changed_count, skipped_count, last_synced_at' : ''})
+       VALUES (?, 'chatgpt-local-sync', ?, ? ${counters ? ", ?, ?, ?, IF(? = 'processing', NULL, CURRENT_TIMESTAMP(3))" : ''})
+       ON DUPLICATE KEY UPDATE
+         ${counters ? `checked_count = IF(${accept}, VALUES(checked_count), checked_count),
+           changed_count = IF(${accept}, VALUES(changed_count), changed_count),
+           skipped_count = IF(${accept}, VALUES(skipped_count), skipped_count),
+           last_synced_at = IF(${accept}, COALESCE(VALUES(last_synced_at), last_synced_at), last_synced_at),` : ''}
+         connection_status = IF(${accept}, VALUES(connection_status), connection_status),
+         sync_state = IF(${accept}, VALUES(sync_state), sync_state)`,
+      [user.id, status, state, ...(counters ? [input.checked, input.processed ?? input.changed, input.skipped, state] : [])],
     );
   }
   return getChatgptActivityConnection(user);
@@ -158,15 +184,16 @@ function semanticFactsFromPayloads(rows: unknown[], date: string): ChatgptJourna
       && (!item.dateKey || item.dateKey === date)
     ));
     semantic.forEach((item, index) => {
-      const key = String(item.summary).replace(/\s+/g, '').slice(0, 48);
+      const summary = assertedSummary(String(item.summary), item.status);
+      const key = summary.replace(/\s+/g, '');
       if (!key || seen.has(key)) return;
       seen.add(key);
       facts.push({
         id: sourceId * 100 + index,
         sourceId,
         category: categoryFor(item.status),
-        title: String(item.summary),
-        summary: String(item.summary),
+        title: summary,
+        summary,
         outputState: outputStateFor(item.status),
         topic: item.topic,
       });
@@ -401,7 +428,6 @@ export async function reconcileChatgptActivity(user: AuthenticatedUser, payload:
     if (written) journals.push(written);
   }
 
-  await upsertConnection(user.id, input);
   return { journals };
 }
 
@@ -429,7 +455,7 @@ export async function listChatgptDailyJournals(user: AuthenticatedUser, rawFrom:
 
 export async function getChatgptActivityConnection(user: AuthenticatedUser): Promise<ChatgptActivityConnectionView> {
   const [rows] = await pool.query(
-    `SELECT connection_status, last_synced_at, checked_count, changed_count, skipped_count, sync_state, updated_at
+    `SELECT connection_status, last_synced_at, checked_count, changed_count, skipped_count, sync_state, generation, issue_codes, updated_at
      FROM chatgpt_activity_connections WHERE user_id = ? AND source_type = 'chatgpt-local-sync' LIMIT 1`,
     [user.id],
   );
@@ -438,6 +464,7 @@ export async function getChatgptActivityConnection(user: AuthenticatedUser): Pro
   if (!row) {
     return {
       status: 'not_connected',
+      generation: 0,
       viaDesktop: false,
       lastSyncedAt: null,
       lastActivityMethod: stats.lastActivityMethod,
@@ -455,12 +482,15 @@ export async function getChatgptActivityConnection(user: AuthenticatedUser): Pro
   if (syncState === 'processing' && Date.now() - new Date(row.updated_at).getTime() > 10 * 60_000) {
     syncState = 'partial';
   }
-  const status = syncState === 'disabled' ? 'not_connected' : 'connected';
+  if (row.connection_status === 'paused') syncState = 'paused';
+  const status = syncState === 'disabled' || syncState === 'paused' ? 'not_connected' : 'connected';
   const checked = Number(row.checked_count);
   const changed = Number(row.changed_count);
   const lastSyncedAt = row.last_synced_at ? new Date(row.last_synced_at).toISOString() : null;
   return {
     status,
+    generation: Number(row.generation ?? 0),
+    issues: decodeJson(archiveIssueSchema.array(), row.issue_codes) ?? [],
     syncState,
     viaDesktop: status === 'connected',
     lastSyncedAt,

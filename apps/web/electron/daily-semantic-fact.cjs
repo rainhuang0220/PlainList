@@ -47,7 +47,7 @@ function isCompleteSemanticFact(text) {
   if (/\b10\.\d{4}|https?:\/\//i.test(raw)) return false;
   if (isKeywordDump(raw)) return false;
   if (chineseCount(raw) < 8 && /[A-Z][a-z]+ [A-Z]/.test(raw)) return false;
-  if (chineseCount(raw) < 16 && !/[的了]/.test(raw) && !/计划第二天/.test(raw)) return false;
+  if (chineseCount(raw) < 16 && !/[的了]/.test(raw) && !/^(计划|继续)/.test(raw)) return false;
   if (/[？?]$/.test(raw) || /[吗呢]$/.test(raw.replace(/。$/, ''))) return false;
   if (/image_asset_pointer|sediment:\/\//i.test(raw)) return false;
   if (/工作树干净|基线已核对|LIVE VISION BLOCKED/.test(raw)) return false;
@@ -146,15 +146,19 @@ function topicFrom(text, title) {
 
 // Classify the original sentence before removing questions or rewriting verbs.
 function notAsserted(text) {
-  return /不(?:对|会|再|能|要|打算|准备|是|做|完成|封板|发布|合入|修复)|未(?:能|有|曾|完成|修复|解决|发布|封板|合入)|尚未|并未|还没|没有|没能|没(?:做|完成|封板|修复|发布)|取消|暂缓|放弃/.test(text)
+  return /失败|延期|延后|推迟|搁置|中止|暂停|中断|作废|回滚|撤回|撤销|取消|未通过|未达成|未成功|没(?:有|能|成功|做|完成|通过)|尚未|并未|未能|还没|不曾|未(?:核对|提交|验收|进行)|没(?:核对|提交|验收|进行)|只(?:是|有).{0,8}(?:计划|讨论|建议)|以为|原本|本来|原定|打算过|声称|听说/.test(text)
+    || /(?:但(?:是)?|可是|然而|却|实际上|不过|最终|结果).{0,20}(?:未|没|不|只|仍|尚|待|再|失败|延|明天|下周|计划)/.test(text)
+    || /^(?:帮忙|能否|建议|请|给我|务必|记得|别忘|你先|让你|要求|拜托|试着|直接|去完成)|(?:帮我|帮忙|请你|需要你|要求你|催促|提醒我|能不能|怎么|如何|可否|能否|请问)/.test(text)
+    || /不(?:对|会|再|能|要|打算|准备|是|做|完成|封板|发布|合入|修复)|未(?:能|有|曾|完成|修复|解决|发布|封板|合入)|尚未|并未|还没|没有|没能|没(?:做|完成|封板|修复|发布)|取消|暂缓|放弃/.test(text)
     || /[?？]|(?:吗|呢)[。!！]?$|是否|如果|假设|可能|或许|也许|好像|大概|似乎|不确定|能否|可以吗|据说/.test(text)
     || /请|帮我|麻烦|希望|需要你|能不能|能否|要求|能帮|给我/.test(text);
 }
 
 function statusFrom(text) {
   if (notAsserted(text)) return 'discussed';
-  if (/明天|下周|计划|下一步|准备|打算|预计|将要|即将|待完成|将于|争取|目标是/.test(text)) return 'planned';
-  if (/已(?:经)?(?:完成|修复|发布|解决|提交|封板|合入)|完成了|(?:修复|发布|解决|提交|封板|合入)了|(?:发布|修复|封板|测试|审查)完成|写完了|补了/.test(text)) return 'completed';
+  const intent = text.replace(/(?:按(?:照)?|根据)(?:既定|原|预定)?计划/g, '');
+  if (/明天|明早|明晚|后天|下(?:周|个?月|次|一|个工作日)|未来|计划|下一步|准备(?:要|去|在|把|完成|核对|发布|修复|测试|提交)|打算|预[计定]|将要|即将|待(?:完成|核对|办|发布|处理)|将于|争取|目标是|安排在|之后再|拟于|准备$|^准备|希望|需要|将(?:完成|核对|发布|修复|测试|提交)|要(?:完成|核对|发布|修复|测试|提交)/.test(intent)) return 'planned';
+  if (/已(?:经)?(?:完成|修复|发布|解决|提交|封板|合入|核对|修改|验收)|完成了|(?:修复|发布|解决|提交|封板|合入|核对|修改|验收)了|(?:发布|修复|封板|测试|审查|核对)完成|写完了|补了/.test(intent)) return 'completed';
   if (/修复|排查|推进|继续|修改|重写|核对/.test(text)) return 'progress';
   return 'discussed';
 }
@@ -193,8 +197,7 @@ function wrapFact(object, status, topic) {
   return clipSentence(leads[status] || leads.discussed);
 }
 
-function toDeclarative(sentence, topic, title) {
-  if (notAsserted(sentence)) return null;
+function toDeclarative(sentence, topic, title, status) {
   let value = stripBannedPhrases(stripTitle(sanitizeUserText(sentence), title));
   if (!value || isInstructionResidue(value)) return null;
   value = value
@@ -203,7 +206,7 @@ function toDeclarative(sentence, topic, title) {
     .trim();
   if (!value) return null;
 
-  if (/明天/.test(value) && /测试/.test(value)) {
+  if (status === 'planned' && /明天/.test(value) && /测试/.test(value)) {
     const planned = topic && topic !== '工作'
       ? (/产品测试/.test(value)
         ? `计划第二天继续对${topic}进行产品测试`
@@ -213,15 +216,23 @@ function toDeclarative(sentence, topic, title) {
     return isCompleteSemanticFact(fact) ? fact : null;
   }
 
+  // Topic-specific rewrites must never upgrade plans into achievements.
+  if (status === 'planned') {
+    const object = value.replace(/^(?:计划了?|准备|打算|预计|将要|拟于)/, '')
+      .replace(/明天/g, '第二天').replace(/完成了/g, '完成');
+    if (/核对/.test(object) && /参考文献/.test(object)) {
+      return clipSentence('计划核对论文的参考文献');
+    }
+    return clipSentence(`计划${object}`);
+  }
   if (/两篇论文/.test(value) && /(录用|投)/.test(value)) {
-    const fact = /参考文献/.test(value)
-      ? '讨论了已录用论文与在投论文的区分，并核对了参考文献。'
-      : '讨论了已录用论文与在投论文的区分。';
+    const fact = '讨论了已录用论文与在投论文的区分。';
     return isCompleteSemanticFact(fact) ? fact : null;
   }
 
   if (/乱加参考文献|参考文献/.test(value) && /论文|相关工作/.test(value + topic)) {
-    const fact = clipSentence('核对了论文相关工作中的参考文献');
+    const fact = status === 'completed' && /已(?:经)?核对|核对了|完成了?.*核对|核对.*完成/.test(value)
+      ? '核对了论文相关工作中的参考文献。' : '讨论了论文相关工作中的参考文献。';
     return isCompleteSemanticFact(fact) ? fact : null;
   }
 
@@ -238,17 +249,22 @@ function toDeclarative(sentence, topic, title) {
 
   if (/^(这是|包括有|所以|然后|结论[:：]|嗯)/.test(value)) return null;
   if (isQuestion(value)) return null;
-  if (statusFrom(sentence) === 'completed' && /封板/.test(value) && topic && topic !== '工作') {
+  if (status === 'completed' && /封板/.test(value) && topic && topic !== '工作') {
     const fact = clipSentence(`完成了${topic}当前版本封板`);
     return isCompleteSemanticFact(fact) ? fact : null;
   }
-  if (statusFrom(sentence) === 'completed' && /已发布完成|发布完成/.test(value) && topic && topic !== '工作') {
+  if (status === 'completed' && /已发布完成|发布完成/.test(value) && topic && topic !== '工作') {
     const version = value.match(/v\d+\.\d+(?:\.\d+)?/);
     const fact = clipSentence(`完成了${topic}${version ? ` ${version[0]}` : ''}版本的正式发布`);
     return isCompleteSemanticFact(fact) ? fact : null;
   }
 
+  if (/^正在/.test(value)) {
+    const action = value.slice(2).replace(/\bbug$/i, '问题');
+    return clipSentence(`继续${action}`);
+  }
   const rewritten = value
+    .replace(/^(?:按(?:照)?|根据)(?:既定|原|预定)?计划/, '')
     .replace(/^本轮已完成并处理了/, '完成了')
     .replace(/^本轮已完成并/, '完成了')
     .replace(/^已完成/, '完成了')
@@ -259,13 +275,17 @@ function toDeclarative(sentence, topic, title) {
   const direct = clipSentence(withTopic);
   if (COMPLETE_LEAD.test(direct) && isCompleteSemanticFact(direct)) return direct;
 
-  const status = statusFrom(value);
   if (!/^(排查|修复|修改|核对|调整|重写|验收)/.test(value)) return null;
   let object = value
     .replace(/^(请你?|帮我|已)?(完成了|完成|修复了|修复|讨论了|讨论|计划了|计划|推进了|推进|核对了|核对|修改了|修改|排查了|排查|确认了|确认|继续推进|继续)/, '')
     .replace(/^了/, '')
     .trim();
-  if (!isCleanObject(object)) return null;
+  if (!isCleanObject(object)) {
+    if (topic !== '工作' && /[a-z]/i.test(object) && !/[:？?]/.test(object)) {
+      return clipSentence(`讨论了${value}的具体工作安排`);
+    }
+    return null;
+  }
   const wrapped = wrapFact(object, status === 'discussed' ? 'progress' : status, topic);
   return isCompleteSemanticFact(wrapped) ? wrapped : null;
 }
@@ -274,64 +294,48 @@ function importance(status) {
   return { completed: 0, progress: 1, planned: 2, discussed: 3 }[status] ?? 4;
 }
 
-function selectFacts(candidates) {
-  const sorted = [...candidates].sort((left, right) => importance(left.status) - importance(right.status)
-    || String(left.dateKey).localeCompare(String(right.dateKey)));
-  const facts = [];
-  const seen = new Set();
-  const perDate = new Map();
-  for (const candidate of sorted) {
-    const key = candidate.dateKey + ':' + candidate.summary.replace(/\s+/g, '').slice(0, 24);
-    if (!key || seen.has(key)) continue;
-    const dateCount = perDate.get(candidate.dateKey) || 0;
-    if (dateCount >= 3) continue;
-    seen.add(key);
-    perDate.set(candidate.dateKey, dateCount + 1);
-    facts.push({
-      topic: candidate.topic,
-      status: candidate.status,
-      summary: candidate.summary,
-      occurredAt: candidate.occurredAt,
-      dateKey: candidate.dateKey,
-      sourceConversationId: candidate.sourceConversationId,
-    });
-  }
-  return facts.slice(0, 8);
-}
-
-function extractDailySemanticFacts(archive) {
+function extractDailyActivity(archive) {
   const title = String(archive.title || '');
-  const users = (archive.messages || []).filter((message) => message.role === 'user');
-  const conversationText = users.map((message) => message.content).join('\n');
-  const topic = topicFrom(conversationText, title);
-  const candidates = [];
-
-  for (const message of users) {
-    if (!isMeaningfulActivity(message.content)) continue;
-    const prepared = stripBannedPhrases(message.content);
-    if (isNoiseSentence(prepared) && chineseCount(sanitizeUserText(prepared)) < 24) continue;
-    const sentences = splitSentences(prepared);
-    for (const sentence of sentences) {
-      if (isNoiseSentence(sentence)) continue;
-      const summary = toDeclarative(sentence, topic, title);
-      if (!summary) continue;
-      if (title && summary.includes(title)) continue;
-      if (!isCompleteSemanticFact(summary)) continue;
-      candidates.push({
-        topic: topicFrom(`${summary} ${message.content}`, title) || topic,
-        status: statusFrom(sentence),
-        summary,
-        occurredAt: message.occurredAt,
-        dateKey: message.dateKey,
-        sourceConversationId: archive.conversationId,
+  const byDay = new Map();
+  let truncatedFacts = 0;
+  for (const message of archive.messages || []) {
+    if (message.role !== 'user') continue;
+    for (const sentence of splitSentences(stripBannedPhrases(message.content))) {
+      if (!isMeaningfulActivity(sentence) || notAsserted(sentence)) continue;
+      const topic = topicFrom(sentence, title);
+      // Short project updates can still be meaningful. Keep explicit questions,
+      // instructions and uncertain outcomes out of both projections.
+      if (isNoiseSentence(sentence) && !(PROJECT.test(sentence) && /^修复/.test(sentence))) continue;
+      const status = statusFrom(sentence);
+      const summary = toDeclarative(sentence, topic, title, status);
+      if (!summary || (title && summary.includes(title)) || !isCompleteSemanticFact(summary)) continue;
+      const day = byDay.get(message.dateKey) ?? new Map();
+      byDay.set(message.dateKey, day);
+      const key = summary.replace(/\s+/g, '');
+      if (day.has(key)) continue;
+      const assertedStatus = /^讨论了/.test(summary) ? 'discussed' : status;
+      day.set(key, {
+        sentence, kind: status === 'planned' ? 'planning' : activityKind(sentence) || 'engineering',
+        semantic: { topic, status: assertedStatus, summary, occurredAt: message.occurredAt,
+          dateKey: message.dateKey, sourceConversationId: archive.conversationId },
       });
     }
   }
+  const entries = [];
+  for (const date of [...byDay.keys()].sort()) {
+    const ranked = [...byDay.get(date).values()].sort((a, b) => importance(a.semantic.status) - importance(b.semantic.status));
+    truncatedFacts += Math.max(0, ranked.length - 3);
+    entries.push(...ranked.slice(0, 3));
+  }
+  return { entries, truncatedFacts };
+}
 
-  return selectFacts(candidates);
+function extractDailySemanticFacts(archive) {
+  return extractDailyActivity(archive).entries.map(item => item.semantic);
 }
 
 module.exports = {
+  extractDailyActivity,
   extractDailySemanticFacts,
   statusFrom,
   splitSentences,

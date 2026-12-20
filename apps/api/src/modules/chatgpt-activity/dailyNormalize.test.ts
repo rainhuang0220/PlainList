@@ -141,3 +141,16 @@ describe('normalizeDailyFacts', () => {
     expect(input.topics.some((topic) => /PlainList/.test(topic.name) || topic.facts.some((item) => /PlainList/.test(item)))).toBe(true);
   });
 });
+
+it('keeps separate completion and future intent for the same project, including legacy planned text', async () => {
+  const { assertedSummary } = await import('./semanticFact');
+  const { composeDailyJournal } = await import('./dailyCompose');
+  const input = normalizeDailyFacts('2026-09-04', [
+    fact({ id: 1, title: '完成了论文第一部分的研究。', outputState: 'produced', topic: '论文' }),
+    fact({ id: 2, title: assertedSummary('核对了论文相关工作中的参考文献。', 'planned'), category: 'planning', topic: '论文' }),
+  ]);
+  expect(input.topics.map(topic => topic.status)).toEqual(['completed', 'planned']);
+  const result = await composeDailyJournal(input, { tryModel: true, complete: async () => '今天已经核对了论文相关工作中的参考文献。' });
+  expect(result.text).toContain('计划核对论文');
+  expect(result.text).not.toContain('核对了');
+});

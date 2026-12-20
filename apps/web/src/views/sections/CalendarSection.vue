@@ -1,5 +1,5 @@
 <template>
-  <section class="section">
+  <section ref="calendarEl" class="section">
     <div class="section-header">
       <h2 class="section-title">{{ year }}</h2>
       <div class="year-nav">
@@ -8,6 +8,7 @@
       </div>
     </div>
 
+    <CheckRangeNotice :status="yearStatus" @retry="fetchVisibleYear" />
     <div v-if="!compact" class="cal-grid cal-grid-desktop">
       <div v-for="monthIndex in 12" :key="monthIndex" class="cal-month">
         <div class="cal-month-name">{{ MONTHS_S[monthIndex - 1] }}</div>
@@ -81,25 +82,12 @@
     </div>
 
     <p v-if="durationFrom > durationTo">{{ t('calendar.future_year', '点击日期安排任务，到期后可打卡。') }}</p>
-    <div v-else class="heatmap-section">
-      <div v-for="habit in habits" :key="habit.id" class="heatmap-row">
-        <div class="heatmap-row-label">
-          {{ habit.name.length > 14 ? `${habit.name.slice(0, 13)}…` : habit.name }}
-        </div>
-        <div class="heatmap-cells">
-          <div
-            v-for="week in heatmapWeeks"
-            :key="week[0]"
-            :title="`${week[0]} – ${week[week.length - 1]}`"
-            class="hm-cell"
-            :class="heatmapLevel(habit, week)"
-          />
-        </div>
-      </div>
-    </div>
+    <YearHeatmap v-else-if="yearStatus.hasData" :key="year" :habits="habits"
+                 :active="renderCalendar" :weeks="heatmapWeeks" :today="todayKey" />
 
     <DurationHoursPanel
-      v-if="durationFrom <= durationTo"
+      v-if="durationFrom <= durationTo && yearStatus.hasData"
+      :active="renderCalendar"
       scope="year"
       :scope-key="durationScopeKey"
       :from="durationFrom"
@@ -125,7 +113,7 @@
               <div>
                 <div class="day-popover-date">{{ dayPopover.title }}</div>
                 <div v-if="futureSelection" class="day-popover-meta">{{ t('calendar.upcoming', '即将到来') }}</div>
-                <div v-else class="day-popover-meta">
+                <div v-else-if="dayStatus.hasData" class="day-popover-meta">
                   {{ dayPopover.completed }} / {{ dayPopover.total }} {{ t('tracker.done_col', 'Done') }}
                 </div>
               </div>
@@ -133,7 +121,7 @@
                 <button
                   class="day-popover-add"
                   type="button"
-                  :disabled="addTaskSaving"
+                  :disabled="addTaskSaving || !canAddTask"
                   @click="openAddTaskForm"
                 >
                   ＋ {{ t('calendar.add_task', '添加任务') }}
@@ -142,7 +130,7 @@
                   class="day-popover-expand"
                   type="button"
                   :title="t('calendar.expand_day', 'Expand day review')"
-                  :disabled="addTaskSaving"
+                  :disabled="addTaskSaving || !yearStatus.hasData"
                   @click="openDayReview"
                 >
                   ↗
@@ -151,6 +139,7 @@
               </div>
             </div>
 
+            <CheckRangeNotice v-if="!futureSelection" :status="dayStatus" @retry="fetchVisibleYear" />
             <div v-if="addTaskOpen" class="day-popover-add-form">
               <div v-if="futureSelection" class="day-popover-add-hint">{{ t('calendar.schedule.hint', '安排当天任务，到期后再打卡') }}</div>
               <div v-else class="day-popover-add-hint">{{ t('calendar.makeup.hint', '补记当天已完成的事项') }}</div>
@@ -159,7 +148,7 @@
                 <p v-if="!retryCheck" class="day-popover-add-message">{{ t('calendar.makeup.confirm_complete', '当天已有同名任务尚未完成。确认将其标记为完成？不会新建第二条。') }}</p>
                 <div class="day-popover-add-row">
                   <button type="button" class="day-popover-add-btn ghost" :disabled="addTaskSaving" @click="cancelAddTask">{{ t('common.back', '返回') }}</button>
-                  <button type="button" class="day-popover-add-btn" :disabled="addTaskSaving" @click="confirmCompleteExisting">{{ retryCheck ? t('calendar.makeup.retry_check', '重试打卡') : t('calendar.makeup.confirm', '确认标记完成') }}</button>
+                  <button type="button" class="day-popover-add-btn" :disabled="addTaskSaving || !canEditDay" @click="confirmCompleteExisting">{{ retryCheck ? t('calendar.makeup.retry_check', '重试打卡') : t('calendar.makeup.confirm', '确认标记完成') }}</button>
                 </div>
               </template>
               <template v-else>
@@ -192,14 +181,13 @@
                 </div>
                 <div class="day-popover-add-row">
                   <button type="button" class="day-popover-add-btn ghost" :disabled="addTaskSaving" @click="cancelAddTask">{{ t('plan.add_cancel', 'Cancel') }}</button>
-                  <button type="button" class="day-popover-add-btn" :disabled="addTaskSaving" @click="submitAddTask">
+                  <button type="button" class="day-popover-add-btn" :disabled="addTaskSaving || !canAddTask" @click="submitAddTask">
                     {{ addTaskSaving ? t('plan.add_saving', 'Saving…') : t('calendar.makeup.save', '保存') }}
                   </button>
                 </div>
               </template>
             </div>
 
-            <p v-if="actionError" role="alert" class="day-popover-add-message">{{ actionError }}</p>
             <div v-if="dayPopover.tasks.length" class="day-popover-list">
               <div
                 v-for="task in dayPopover.tasks"
@@ -230,7 +218,7 @@
                   v-if="!futureSelection"
                   class="day-popover-more"
                   type="button"
-                  :disabled="addTaskSaving"
+                  :disabled="addTaskSaving || !canEditDay"
                   :aria-label="task.name + ' · ' + t('calendar.more', '更多操作')"
                   aria-haspopup="menu"
                   :aria-expanded="actionMenu.open && actionMenu.task?.id === task.id"
@@ -239,7 +227,7 @@
                 >•••</button>
               </div>
             </div>
-            <div v-else class="day-popover-empty">
+            <div v-else-if="futureSelection || dayStatus.hasData" class="day-popover-empty">
               {{ futureSelection ? t('calendar.schedule.empty', '当天暂无安排') : t('calendar.empty_day', 'No completed items for this day') }}
             </div>
             <p v-if="dayReviewLoading" role="status">{{ t('year.journal.loading', '读取中…') }}</p>
@@ -256,7 +244,10 @@
       </Transition>
     </Teleport>
     <DayTaskActionMenu
+      :key="actionMenu.sequence"
       :open="actionMenu.open"
+      :saving="actionMenu.saving"
+      :error="actionMenu.error"
       :x="actionMenu.x"
       :y="actionMenu.y"
       :done="actionMenu.task?.done ?? false"
@@ -284,15 +275,17 @@ import { calendarWeeks, completionPctForDate, decideMakeupTodo, findTodoByNameOn
 import DurationHoursPanel from '@/components/stats/DurationHoursPanel.vue'
 import { yearDateRange, yearScopeKey } from '@/features/duration-stats/scopeKeys'
 import { usePlansStore } from '@/features/plans/model/usePlansStore'
+import CheckRangeNotice from '@/features/checks/CheckRangeNotice.vue'
 import { useChecksStore } from '@/features/checks/model/useChecksStore'
 import { useReviewsStore } from '@/features/reviews/model/useReviewsStore'
 import { useReviewRefresh } from '@/features/reviews/model/useReviewRefresh'
 import { useI18nStore } from '@/shared/i18n/useI18nStore'
+import YearHeatmap from '@/components/calendar/YearHeatmap.vue'
 import YearJournal from '@/components/calendar/YearJournal.vue'
 import DayTaskActionMenu from '@/components/calendar/DayTaskActionMenu.vue'
 import DayReviewOverlay from '@/views/sections/DayReviewOverlay.vue'
 
-defineProps({ active: { type: Boolean, default: true } })
+const props = defineProps({ active: { type: Boolean, default: true } })
 
 const LONG_PRESS_MS = 500
 const LONG_PRESS_MOVE_PX = 10
@@ -314,6 +307,7 @@ let longPressOrigin = null
 const durationRange = computed(() => yearDateRange(year.value))
 const durationFrom = computed(() => durationRange.value.from)
 const durationTo = computed(() => durationRange.value.to > todayKey.value ? todayKey.value : durationRange.value.to)
+const yearStatus = computed(() => checksStore.rangeStatus(durationFrom.value, durationTo.value))
 const durationScopeKey = computed(() => yearScopeKey(year.value))
 
 function shiftVisibleMonth(delta) {
@@ -346,9 +340,25 @@ function onMonthTouchEnd(event) {
 }
 
 const dayPopoverOpen = ref(false)
+const calendarEl = ref(null)
+const intersects = ref(false)
+const renderCalendar = computed(() => props.active !== false || intersects.value || dayPopoverOpen.value)
+let visibilityObserver
+onMounted(() => {
+  if (!calendarEl.value || typeof IntersectionObserver === 'undefined') return
+  visibilityObserver = new IntersectionObserver(([entry]) => { intersects.value = entry.isIntersecting })
+  visibilityObserver.observe(calendarEl.value)
+})
+onUnmounted(() => visibilityObserver?.disconnect())
 const dayPopover = ref(null)
 const futureSelection = computed(() => dayPopover.value?.dateKey > todayKey.value)
-const actionError = ref('')
+const dayStatus = computed(() => {
+  const day = dayPopover.value?.dateKey ?? todayKey.value
+  return checksStore.rangeStatus(day, day)
+})
+const canEditDay = computed(() => !futureSelection.value && dayStatus.value.writable)
+const canAddTask = computed(() => futureSelection.value || canEditDay.value)
+let menuSequence = 0
 const retryCheck = ref(false)
 const dayReviewOpen = ref(false)
 const popoverStyle = ref({})
@@ -418,6 +428,9 @@ function dateKey(month, day) {
 
 // Read individual rows in the user's original order, only for the open card.
 function tasksForDate(key) {
+  if (key <= todayKey.value && !checksStore.rangeStatus(key, key).hasData) {
+    return { tasks: [], total: null, completed: null }
+  }
   const tasks = plansStore.plans.filter(task => isPlanVisibleOnDate(task, key)).map((task) => ({
     id: task.id,
     name: task.name,
@@ -440,17 +453,24 @@ const scheduledByDate = computed(() => {
   return grouped
 })
 
-const dayScores = computed(() => {
+// Cache each day separately. A single check updates its day and the matching
+// habit/week, without scanning all plans on every other date.
+const scoreByDay = computed(() => heatmapWeeks.value.flat().map(key => ({
+  key,
+  score: computed(() => {
+    if (key > todayKey.value) return null
+    const todos = scheduledByDate.value.get(key)
+    const recurring = habits.value
+    if (!todos && !recurring.length) return null
+    return completionPctForDate(todos ? recurring.concat(todos) : recurring, checksStore.checks, key)
+  }),
+})))
+const dayScores = computed(previous => {
+  if (!yearStatus.value.hasData) return new Map()
+  if (!renderCalendar.value) return previous ?? new Map()
   const scores = new Map()
-  const recurring = habits.value
-  for (const week of heatmapWeeks.value) {
-    for (const key of week) {
-      if (key > todayKey.value) continue
-      const todos = scheduledByDate.value.get(key)
-      if (!todos && !recurring.length) continue
-      const score = completionPctForDate(todos ? recurring.concat(todos) : recurring, checksStore.checks, key)
-      if (score) scores.set(key, score)
-    }
+  for (const { key, score } of scoreByDay.value) {
+    if (score.value) scores.set(key, score.value)
   }
   return scores
 })
@@ -470,7 +490,7 @@ function dayClass(month, day) {
   const isFuture = key > todayKey.value
   const pct = dayScores.value.get(key)?.pct ?? null
   return [
-    pctClass(pct),
+    !isFuture && !yearStatus.value.hasData ? 'unknown' : pctClass(pct),
     isToday ? 'today' : '',
     isFuture ? 'future' : '',
     isFuture && scheduledByDate.value.has(key) ? 'scheduled' : '',
@@ -480,7 +500,8 @@ function dayClass(month, day) {
 function dayTitle(month, day) {
   const key = dateKey(month, day)
   const pct = dayScores.value.get(key)?.pct ?? null
-  const empty = key <= todayKey.value ? t('calendar.no_tasks', '无任务')
+  const empty = key <= todayKey.value && !yearStatus.value.hasData ? t('checks.unknown', '打卡记录待读取')
+    : key <= todayKey.value ? t('calendar.no_tasks', '无任务')
     : scheduledByDate.value.has(key) ? t('calendar.scheduled', '已排期') : t('calendar.upcoming', 'upcoming')
   return t('calendar.day_title', '{month} {day}: {value}', {
     month: MONTHS_S.value[month],
@@ -540,9 +561,12 @@ function openTaskActions(task, event) {
 }
 
 function openActionMenu(task, x, y) {
-  if (futureSelection.value || addTaskSaving.value) return
-  actionError.value = ''
+  if (!canEditDay.value || futureSelection.value || addTaskSaving.value) return
   actionMenu.value = {
+    sequence: ++menuSequence,
+    dateKey: dayPopover.value.dateKey,
+    saving: false,
+    error: '',
     open: true,
     x,
     y,
@@ -573,6 +597,7 @@ function resetAddTaskForm() {
 }
 
 function openAddTaskForm() {
+  if (!canAddTask.value) return
   if (addTaskOpen.value) {
     resetAddTaskForm()
     return
@@ -591,7 +616,7 @@ function cancelAddTask() {
 async function confirmCompleteExisting() {
   const plan = pendingCompletePlan.value
   const key = dayPopover.value?.dateKey
-  if (!plan || !key || futureSelection.value || addTaskSaving.value) return
+  if (!plan || !key || !canEditDay.value || addTaskSaving.value) return
   addTaskSaving.value = true
   try {
     await checksStore.setCheck(Number(plan.id), key, { done: true })
@@ -618,7 +643,7 @@ async function submitAddTask() {
   const name = addTaskName.value.trim()
   const key = dayPopover.value?.dateKey
   const time = addTaskTime.value.trim() || '09:00'
-  if (!key || addTaskSaving.value || addTaskConfirm.value) return
+  if (!key || !canAddTask.value || addTaskSaving.value || addTaskConfirm.value) return
   const description = addTaskDesc.value.trim() || undefined
   const draft = createPlanSchema.safeParse({ name, description, time, scheduledDate: key, type: 'todo' })
   if (!draft.success) {
@@ -701,7 +726,7 @@ async function submitAddTask() {
 
 function onTaskPointerDown(task, event) {
   // Fine pointer: right-click only. Coarse/touch: long-press.
-  if (futureSelection.value || event.pointerType === 'mouse') return
+  if (!canEditDay.value || event.pointerType === 'mouse') return
   clearLongPress()
   longPressOrigin = { x: event.clientX, y: event.clientY, task }
   longPressTimer = window.setTimeout(() => {
@@ -730,41 +755,35 @@ function onTaskContextMenu(task, event) {
   openActionMenu(task, event.clientX, event.clientY)
 }
 
-async function onActionToggleDone() {
-  const task = actionMenu.value.task
-  const key = dayPopover.value?.dateKey
-  if (!task || !key || futureSelection.value) return
-  try {
-    await checksStore.setCheck(Number(task.id), key, { done: !task.done })
-    refreshDayPopoverTasks()
-  } catch {
-    actionError.value = t('calendar.action.failed', '未能保存打卡，请重试。')
-    refreshDayPopoverTasks()
-  } finally {
-    closeActionMenu()
-  }
+function onActionToggleDone() {
+  return saveMenuAction({ done: !actionMenu.value.task?.done })
 }
 
-async function onActionEditMinutes(minutes) {
-  const task = actionMenu.value.task
-  const key = dayPopover.value?.dateKey
-  if (!task || !key || futureSelection.value) return
+function onActionEditMinutes(minutes) {
+  return saveMenuAction({ done: true, actualMinutes: minutes })
+}
+
+async function saveMenuAction(change) {
+  const menu = actionMenu.value
+  const { task, dateKey, sequence } = menu
+  if (!menu.open || menu.saving || !task || !canEditDay.value || futureSelection.value
+    || dateKey !== dayPopover.value?.dateKey) return
+  const stillOpen = () => actionMenu.value.sequence === sequence
+    && actionMenu.value.task?.id === task.id && dayPopover.value?.dateKey === dateKey
+  menu.saving = true
+  menu.error = ''
   try {
-    await checksStore.setCheck(Number(task.id), key, {
-      done: true,
-      actualMinutes: minutes,
-    })
-    refreshDayPopoverTasks()
+    await checksStore.setCheck(Number(task.id), dateKey, change)
+    if (stillOpen()) closeActionMenu()
   } catch {
-    actionError.value = t('calendar.action.failed', '未能保存打卡，请重试。')
-    refreshDayPopoverTasks()
+    if (stillOpen()) menu.error = t('calendar.action.failed', '未能保存打卡，请重试。')
   } finally {
-    closeActionMenu()
+    menu.saving = false
+    if (dayPopoverOpen.value && dayPopover.value?.dateKey === dateKey) refreshDayPopoverTasks()
   }
 }
 
 function openDayPopover(month, day, event) {
-  actionError.value = ''
   closeActionMenu()
   resetAddTaskForm()
   const key = dateKey(month, day)
@@ -811,7 +830,7 @@ function closeDayPopover() {
 }
 
 function openDayReview() {
-  dayReviewOpen.value = true
+  if (yearStatus.value.hasData) dayReviewOpen.value = true
 }
 
 function closeDayReview() {
@@ -823,26 +842,13 @@ async function fetchVisibleYear() {
   const to = durationTo.value
   if (from > to) return
   await checksStore.fetchRange(from, to).catch(reportLoadError)
-  refreshDayPopoverTasks()
 }
 
-function heatmapLevel(habit, week) {
-  let done = 0
-  let total = 0
-  for (const key of week) {
-    if (key > todayKey.value || !isPlanVisibleOnDate(habit, key)) continue
-    total++
-    if (checksStore.isChecked(habit.id, key)) done++
-  }
-
-  if (!total) return ''
-  const ratio = done / total
-  if (ratio >= 0.8) return 'lvl4'
-  if (ratio >= 0.6) return 'lvl3'
-  if (ratio >= 0.4) return 'lvl2'
-  if (ratio > 0) return 'lvl1'
-  return ''
-}
+// A foreground read or a retry in a different section can refresh the open
+// card too. Keep form fields and the currently edited menu intact.
+watch([() => dayStatus.value.updatedAt, () => dayStatus.value.state, () => plansStore.plans], () => {
+  if (dayPopoverOpen.value) refreshDayPopoverTasks()
+})
 
 watch(todayKey, (current, previous) => {
   const prior = parseDateKey(previous)
@@ -944,20 +950,11 @@ onUnmounted(clearLongPress)
   background: color-mix(in srgb, var(--faint2) 82%, transparent);
   border-color: color-mix(in srgb, var(--faint) 52%, var(--dark));
 }
+.cal-day.unknown { background: transparent; border: 1px dashed var(--muted); }
 .cal-day.pct-25  { background: var(--faint); }
 .cal-day.pct-50  { background: var(--muted); }
 .cal-day.pct-75  { background: var(--mid); }
 .cal-day.pct-100 { background: var(--dark); }
-
-.heatmap-section { margin-top: 2rem; display: flex; flex-direction: column; gap: .6rem; }
-.heatmap-row { display: flex; align-items: center; gap: .8rem; }
-.heatmap-row-label { font-size: .7rem; color: var(--muted); width: 90px; flex-shrink: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.heatmap-cells { display: flex; gap: 2px; flex-wrap: nowrap; }
-.hm-cell { width: 10px; height: 10px; border-radius: 2px; background: var(--faint2); flex-shrink: 0; }
-.hm-cell.lvl1 { background: var(--faint); }
-.hm-cell.lvl2 { background: var(--muted); }
-.hm-cell.lvl3 { background: var(--mid); }
-.hm-cell.lvl4 { background: var(--dark); }
 
 .day-popover-overlay {
   position: fixed;
@@ -1252,22 +1249,6 @@ onUnmounted(clearLongPress)
   }
   .day-popover-list {
     max-height: none;
-  }
-}
-
-@media (max-width: 520px) {
-  .heatmap-row {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: .4rem;
-  }
-  .heatmap-row-label {
-    width: auto;
-  }
-  .heatmap-cells {
-    width: 100%;
-    overflow-x: auto;
-    padding-bottom: 2px;
   }
 }
 </style>

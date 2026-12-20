@@ -71,7 +71,15 @@ test('bootstrap, interrupted DDL and DML, upgrade, rerun and snapshot have ident
     await db.query('DROP TRIGGER interrupt_ddl');
     assert.equal((await rows(db, "SHOW COLUMNS FROM duration_chart_prefs LIKE 'version'"))[0].Default, '1');
     await assert.rejects(migrateSchema(db, files.filter(f => f < '015')), /Unresolved/);
+    await db.query(`INSERT INTO activity_sources
+      (user_id, source_type, idempotency_key, date_start, date_end, schema_version, content_hash, compact_payload)
+      VALUES (1, 'chatgpt-local-sync', 'legacy', '2026-09-01', '2026-09-05', '1', 'a',
+      JSON_OBJECT('dailySemanticFacts', JSON_ARRAY(
+        JSON_OBJECT('dateKey','2026-09-01'), JSON_OBJECT('dateKey','2026-09-05'),
+        JSON_OBJECT('dateKey','2026-09-05'), JSON_OBJECT('dateKey','2026-02-31'))))`);
     await migrateSchema(db, files.filter(f => f < '018'));
+    const dates = await rows(db, 'SELECT date_key FROM activity_source_dates ORDER BY date_key');
+    assert.deepEqual(dates.map(d => d.date_key), ['2026-09-01', '2026-09-05']);
     await db.query(`INSERT INTO activity_goals
       (user_id,title,priority_rank,time_horizon,success_signals,anti_goals,version)
       VALUES (1,'initial',1,'near_term',JSON_ARRAY(),JSON_ARRAY(),3)`);

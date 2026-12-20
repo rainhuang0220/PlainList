@@ -127,4 +127,8 @@ const totalCount = computed(() =>
   color: var(--mid);
   white-space: nowrap;
 }
+@media (max-width: 768px), (pointer: coarse) {
+  .hccp-toggle { min-height: 44px; }
+  .hccp-name { min-width: 0; overflow-wrap: anywhere; }
+}
 </style>

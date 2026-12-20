@@ -16,8 +16,11 @@ export interface ReminderScheduleItem {
   at: Date;
 }
 
+export type PermissionResult = 'granted' | 'denied' | 'prompt' | 'timeout' | 'error';
+
 export interface NotificationScheduler {
-  requestPermission(): Promise<boolean>;
+  checkPermission(): Promise<PermissionResult>;
+  requestPermission(onLateResult: (result: PermissionResult) => void): Promise<PermissionResult>;
   syncFromPlans(plans: ReminderPlanLike[], userId: number): Promise<void>;
   clearAll(userId: number): Promise<void>;
 }

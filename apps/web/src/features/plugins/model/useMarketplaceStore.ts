@@ -41,6 +41,10 @@ export const useMarketplaceStore = defineStore('marketplace', () => {
 
   // --- Theme state (migrated from old usePluginsStore) ---
   const themeVars = reactive<ThemeVars>({ ...DEFAULT_THEME_VARS });
+  let themeRequest = 0;
+  let savedThemeId: string | undefined;
+  const themeError = ref<string | null>(null);
+  const themeLoading = ref(false);
   const activeThemeId = ref<string>('default');
   const previewingThemeId = ref<string | null>(null);
   const previewing = ref(false);
@@ -138,40 +142,43 @@ export const useMarketplaceStore = defineStore('marketplace', () => {
     previewingThemeId.value = null;
   }
 
-  async function loadActiveTheme() {
-    const owner = session;
+  async function loadActiveTheme(savedId?: string) {
+    const request = ++themeRequest;
+    themeLoading.value = true;
     try {
-      const { themeId } = await get<{ themeId: string }>('/marketplace/active-theme');
-      if (owner !== session) return;
-      if (previewing.value) return;
+      const themeId = savedId ?? (await get<{ themeId: string }>('/marketplace/active-theme')).themeId;
+      if (request !== themeRequest) return;
+      savedThemeId = themeId;
+      const vars = themeId === 'default' ? DEFAULT_THEME_VARS
+        : (await listThemePackThemes()).find(t => t.id === themeId)?.vars;
+      if (request !== themeRequest) return;
+      if (!vars || !Object.keys(vars).length) throw new Error('Missing theme');
+      // A new preview may have started while loading the account preference.
+      // Update its rollback target without changing what the user is seeing.
+      if (previewing.value) savedVars = { ...DEFAULT_THEME_VARS, ...vars };
+      else applyVars(vars);
       activeThemeId.value = themeId;
-      if (themeId === 'default') {
-        applyVars(DEFAULT_THEME_VARS);
-        return;
-      }
-      const manifest = await get<PluginVersionManifest>('/marketplace/detail/theme-pack/manifest').catch(() => null);
-      if (owner !== session || previewing.value) return;
-      const theme = manifest?.themes?.find((t: ThemeDefinition) => t.id === themeId);
-      applyVars(theme?.vars ?? DEFAULT_THEME_VARS);
+      themeError.value = null;
     } catch {
-      if (owner !== session) return;
-      activeThemeId.value = 'default';
-      applyVars(DEFAULT_THEME_VARS);
+      if (request === themeRequest) {
+        themeError.value = savedThemeId ? '主题已保存，资源暂未载入。仍使用上次生效的样式。'
+          : '暂时无法读取已保存的主题。';
+      }
+    } finally {
+      if (request === themeRequest) themeLoading.value = false;
     }
+  }
+
+  function retryTheme() {
+    return loadActiveTheme(savedThemeId);
   }
 
   async function saveTheme(themeId: string) {
     const owner = session;
     await post<{ ok: true }>('/marketplace/active-theme', { themeId });
     if (owner !== session) return;
-    const manifest = await get<PluginVersionManifest>('/marketplace/detail/theme-pack/manifest').catch(() => null);
-    if (owner !== session) return;
-    const theme = manifest?.themes?.find((t: ThemeDefinition) => t.id === themeId);
-    applyVars(theme?.vars ?? DEFAULT_THEME_VARS);
-    activeThemeId.value = themeId;
-    savedVars = null;
-    previewing.value = false;
-    previewingThemeId.value = null;
+    if (previewingThemeId.value === themeId) revertTheme();
+    await loadActiveTheme(themeId);
   }
 
   async function listThemePackThemes(): Promise<ThemeDefinition[]> {
@@ -240,15 +247,24 @@ export const useMarketplaceStore = defineStore('marketplace', () => {
     }
   }
 
+  let pendingManifests = false;
   async function loadMyPlugins() {
     const request = ++pluginsRequest;
     pluginsLoading.value = true;
     pluginsError.value = null;
     try {
       const result = await get<UserPluginRecord[]>('/marketplace/my-plugins');
-      if (request === pluginsRequest) myPlugins.value = result;
+      if (request !== pluginsRequest) return;
+      myPlugins.value = result;
+      if (pendingManifests) {
+        await loadAvailableManifests();
+        if (request === pluginsRequest) pendingManifests = false;
+      }
     } catch (e) {
-      if (request === pluginsRequest) pluginsError.value = e instanceof Error ? e.message : 'load failed';
+      if (request === pluginsRequest) {
+        pendingManifests = true;
+        pluginsError.value = e instanceof Error ? e.message : 'load failed';
+      }
     } finally {
       if (request === pluginsRequest) pluginsLoading.value = false;
     }
@@ -303,8 +319,8 @@ export const useMarketplaceStore = defineStore('marketplace', () => {
     const owner = session;
     await post('/marketplace/my-plugins/install', { pluginId });
     if (owner !== session) return;
+    pendingManifests = true;
     await loadMyPlugins();
-    if (owner === session && !pluginsError.value) await loadAvailableManifests();
   }
 
   async function changeSubscription(pluginId: string, action: 'uninstall' | 'enable' | 'disable') {
@@ -326,8 +342,8 @@ export const useMarketplaceStore = defineStore('marketplace', () => {
         await post(`/marketplace/my-plugins/${pluginId}/toggle`, { enabled: action === 'enable' });
       }
       if (owner !== session) return;
+      if (action === 'enable') pendingManifests = true;
       await loadMyPlugins();
-      if (owner === session && !pluginsError.value && action === 'enable') await loadAvailableManifests(pluginId);
     } finally {
       if (stopLocal && owner === session) stoppingFish.value = false;
     }
@@ -350,6 +366,11 @@ export const useMarketplaceStore = defineStore('marketplace', () => {
 
   function clear() {
     session++;
+    themeRequest++;
+    savedThemeId = undefined;
+    themeError.value = null;
+    themeLoading.value = false;
+    pendingManifests = false;
     stoppingFish.value = false;
     searchRequest++;
     pluginsRequest++;
@@ -405,6 +426,7 @@ export const useMarketplaceStore = defineStore('marketplace', () => {
     previewTheme,
     revertTheme,
     loadActiveTheme,
+    themeLoading, themeError, retryTheme,
     saveTheme,
     listThemePackThemes,
     // Widgets

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { decodeJson } from '../../db/json';
 import { pool } from '../../db/pool';
 import { withTransaction } from '../../db/transaction';
+import { discardUpload } from '../activity-knowledge/batches';
 import { invalidateDates } from '../activity-knowledge/sourceDates';
 
 const evidenceSchema = z.object({
@@ -31,7 +32,7 @@ export async function excludeSourceDay(user: AuthenticatedUser, params: unknown)
   const { id, date } = sourceDaySchema.parse(params);
   await withTransaction(async db => {
     const [rows] = await db.query(
-      `SELECT s.id FROM activity_sources s
+      `SELECT s.id, s.idempotency_key FROM activity_sources s
        JOIN activity_source_dates d ON s.id = d.source_id AND s.user_id = d.user_id
        WHERE s.user_id = ? AND s.id = ? AND d.date_key = ? AND s.source_type = 'chatgpt-local-sync'
          AND s.status = 'active' FOR UPDATE`, [user.id, id, date]);
@@ -40,6 +41,7 @@ export async function excludeSourceDay(user: AuthenticatedUser, params: unknown)
                     WHERE user_id = ? AND id = ?`, [date, user.id, id]);
     await db.query('DELETE FROM activity_facts WHERE user_id = ? AND source_id = ? AND date_key = ?', [user.id, id, date]);
     await db.query('DELETE FROM activity_source_dates WHERE user_id = ? AND source_id = ? AND date_key = ?', [user.id, id, date]);
+    await discardUpload(db, user.id, (rows[0] as { idempotency_key: string }).idempotency_key);
     await invalidateDates(db, user.id, [date], true);
   });
   return date;

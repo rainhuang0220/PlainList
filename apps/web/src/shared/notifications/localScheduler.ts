@@ -1,6 +1,33 @@
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { buildReminderSchedules } from './planReminders';
-import type { NotificationScheduler, ReminderPlanLike } from './types';
+import type { NotificationScheduler, PermissionResult, ReminderPlanLike } from './types';
+
+const reminderGroup = (userId: number) => 'plainlist.reminders.' + userId;
+
+// The native dialog can outlive a JS timeout. Keep its result available to
+// the requesting session without blocking the notification mutation queue.
+function readPermission(
+  method: 'checkPermissions' | 'requestPermissions',
+  ms: number,
+  onLateResult?: (result: PermissionResult) => void,
+): Promise<PermissionResult> {
+  return new Promise(resolve => {
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      resolve('timeout');
+    }, ms);
+    function finish(result: PermissionResult) {
+      window.clearTimeout(timer);
+      if (timedOut) onLateResult?.(result);
+      else resolve(result);
+    }
+    Promise.resolve().then(() => LocalNotifications[method]()).then(
+      ({ display }) => finish(display === 'prompt-with-rationale' ? 'prompt' : display),
+      () => finish('error'),
+    );
+  });
+}
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -31,18 +58,31 @@ async function reconcile(userId: number, plans: ReminderPlanLike[], revision?: n
       continue;
     }
     const item = desired.get(id);
-    if (item && extra.userId === userId && item.at.getTime() === extra.at && item.body === body) {
+    if (item && extra.userId === userId && extra.group === reminderGroup(userId)
+      && item.at.getTime() === extra.at && item.body === body) {
       desired.delete(id);
     } else cancel.push({ id });
   }
   if (revision != null && revision !== version) return;
   if (cancel.length) await LocalNotifications.cancel({ notifications: cancel });
   if (!desired.size || revision !== version) return;
+  const group = reminderGroup(userId);
   await LocalNotifications.schedule({
     notifications: [...desired.values()].map(({ id, title, body, at, planId }) => ({
-      id, title, body, schedule: { at }, extra: { userId, planId, at: at.getTime() },
+      id, title, body, group, schedule: { at }, extra: { userId, planId, group, at: at.getTime() },
     })),
   });
+}
+
+async function clearDelivered(userId: number) {
+  const delivered = await withTimeout(LocalNotifications.getDeliveredNotifications(), 4000, 'getDeliveredNotifications');
+  const notifications = delivered.notifications.filter(({ id, extra, group }) => {
+    // Android exposes the notification group, not Capacitor's custom extra.
+    // iOS preserves extra. Leave unidentifiable legacy notifications alone.
+    if (group != null) return group === reminderGroup(userId);
+    return extra?.userId === userId && Number.isInteger(extra.planId) && extra.planId + 100000 === id;
+  });
+  if (notifications.length) await LocalNotifications.removeDeliveredNotifications({ notifications });
 }
 
 // Permission prompts may resolve after logout. Never let an earlier prompt
@@ -57,17 +97,8 @@ function enqueue(action: () => Promise<void>) {
 }
 
 export const localScheduler: NotificationScheduler = {
-  async requestPermission() {
-    try {
-      const current = await withTimeout(LocalNotifications.checkPermissions(), 4000, 'checkPermissions');
-      if (current.display === 'granted') return true;
-      const requested = await withTimeout(LocalNotifications.requestPermissions(), 15000, 'requestPermissions');
-      return requested.display === 'granted';
-    } catch (error) {
-      console.warn('[notifications] permission failed', error);
-      return false;
-    }
-  },
+  checkPermission: () => readPermission('checkPermissions', 4000),
+  requestPermission: onLateResult => readPermission('requestPermissions', 15000, onLateResult),
 
   async syncFromPlans(plans: ReminderPlanLike[], userId: number) {
     const revision = ++version;
@@ -81,6 +112,12 @@ export const localScheduler: NotificationScheduler = {
 
   async clearAll(userId: number) {
     version++;
-    await enqueue(() => reconcile(userId, []));
+    await enqueue(async () => {
+      try {
+        await reconcile(userId, []);
+      } finally {
+        await clearDelivered(userId);
+      }
+    });
   },
 };

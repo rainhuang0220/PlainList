@@ -21,9 +21,14 @@ export async function checkWidget(id: string, src: string, signal: AbortSignal) 
     });
     if (response.ok) {
       const data = await response.json();
-      if (id === 'focus-bay' ? data.widget === id : Array.isArray(data.current_app)) return;
+      if (id === 'focus-bay' && data.widget === id) {
+        if (data.accountScopes === 1) return;
+        throw new RangeError('请升级本机 Focus Bay 后重试，旧版无法区分不同账号的历史。');
+      }
+      if (id === 'fishtime' && Array.isArray(data.current_app)) return;
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof RangeError) throw error;
     // Browsers deliberately report a blocked connection as a generic failure.
   }
   if (id === 'focus-bay') {

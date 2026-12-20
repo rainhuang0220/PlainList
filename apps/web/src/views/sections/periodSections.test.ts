@@ -5,6 +5,7 @@ import { getAppDayClock, resetAppDayClockForTests } from '@/shared/clock/localDa
 import { usePlansStore } from '@/features/plans/model/usePlansStore';
 import { useChecksStore } from '@/features/checks/model/useChecksStore';
 import { useReviewsStore } from '@/features/reviews/model/useReviewsStore';
+import HabitHeatmapRow from '@/components/calendar/HabitHeatmapRow.vue';
 import YearJournal from '@/components/calendar/YearJournal.vue';
 import DurationHoursPanel from '@/components/stats/DurationHoursPanel.vue';
 import WeeklyReviewPanel from '@/components/reviews/WeeklyReviewPanel.vue';
@@ -37,7 +38,7 @@ async function advanceTo(date: string) {
   await nextTick();
   await nextTick();
 }
-beforeEach(() => {
+beforeEach(async () => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date(day + 'T16:00:00'));
   vi.stubGlobal('window', { innerHeight: 750, innerWidth: 400 });
@@ -46,7 +47,9 @@ beforeEach(() => {
   setActivePinia(createPinia());
   scope = effectScope();
   usePlansStore().plans = [habit, todo];
-  useChecksStore().checks = { 1: { [day]: { done: true } }, 2: { [day]: { done: true } } };
+  api.get.mockResolvedValueOnce({ 1: { [day]: { done: true } }, 2: { [day]: { done: true } } });
+  await useChecksStore().fetchRange('2026-01-01', day);
+  api.get.mockClear();
 });
 afterEach(() => {
   scope.stop();
@@ -56,6 +59,93 @@ afterEach(() => {
 });
 
 describe('actual dashboard sections', () => {
+  it('does not fabricate empty check totals or send writes after failing a cold read', async () => {
+    useChecksStore().clear();
+    const month = setup(TrackerSection), year = setup(CalendarSection), week = setup(WeekSection);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    api.get.mockRejectedValue(new Error('503'));
+    await month.loadMonth();
+    expect(month.monthStatus.value.state).toBe('failed');
+    expect(month.summary.value).toEqual([]);
+    expect(month.planPct(habit)).toBe('—');
+    await month.toggleCell(habit, month.selectedCell.value);
+    await week.loadWeekChecks();
+    expect(week.weekStatus.value.hasData).toBe(false);
+    await week.loadWeeklyInsight();
+    expect(week.insightFailed.value).toBe(true);
+    await year.fetchVisibleYear();
+    expect(year.yearStatus.value.state).toBe('failed');
+    expect(year.dayTitle(11, 20)).not.toContain('0%');
+    expect(year.dayScores.value.size).toBe(0);
+    year.openDayPopover(11, 20, {});
+    expect(year.dayPopover.value.completed).toBeNull();
+    year.openActionMenu(habit, 0, 0);
+    year.openAddTaskForm();
+    expect(year.actionMenu.value.open).toBe(false);
+    expect(year.addTaskOpen.value).toBe(false);
+    expect(api.put).not.toHaveBeenCalled();
+    api.get.mockResolvedValue({ 1: { [day]: { done: true, actualMinutes: 25 } } });
+    await year.fetchVisibleYear();
+    await nextTick();
+    expect(year.dayPopover.value.completed).toBe(1);
+    expect(year.canEditDay.value).toBe(true);
+    expect(month.summary.value[1].val).toBe('1/2');
+    expect(week.weekStatus.value.hasData).toBe(true);
+    warn.mockRestore();
+  });
+
+  it('keeps a cached month visible but read-only on failure and isolates the next selection', async () => {
+    const month = setup(TrackerSection);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    api.get.mockRejectedValueOnce(new Error('503'));
+    await month.loadMonth();
+    expect(month.summary.value[1].val).toBe('2/2');
+    expect(month.monthStatus.value).toMatchObject({ state: 'stale', writable: false });
+    await month.toggleCell(habit, month.selectedCell.value);
+    expect(api.put).not.toHaveBeenCalled();
+    month.prevMonth();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(month.monthStatus.value.state).toBe('ready');
+    expect(useChecksStore().rangeStatus(day, day).state).toBe('stale');
+    warn.mockRestore();
+  });
+
+  it('suspends offscreen annual calculations, preserving selected month and merge drafts on return', () => {
+    const props = reactive({ active: true });
+    const year = setup(CalendarSection, props);
+    const duration = setup(DurationHoursPanel, reactive({
+      scope: 'year', scopeKey: '2026', from: '2026-01-01', to: day, get active() { return props.active; },
+    }));
+    year.visibleMonth.value = 8;
+    duration.mergeLabel.value = 'custom';
+    const cached = year.dayScores.value;
+    const totals = duration.totals.value;
+    expect(cached.get(day).done).toBe(2);
+    props.active = false;
+    useChecksStore().checks[1][day] = { done: false };
+    expect(year.dayScores.value).toBe(cached);
+    expect(duration.totals.value).toBe(totals);
+    props.active = true;
+    expect(year.dayScores.value.get(day).done).toBe(1);
+    expect(year.visibleMonth.value).toBe(8);
+    expect(duration.mergeLabel.value).toBe('custom');
+    expect(duration.totals.value).not.toBe(totals);
+  });
+
+  it('updates only the affected calendar date and matching heatmap week', () => {
+    const earlier = '2026-12-04';
+    const plan = { ...habit, visibleFrom: earlier };
+    usePlansStore().plans = [plan];
+    const year = setup(CalendarSection);
+    const row = setup(HabitHeatmapRow, { habit: plan, weeks: [[earlier], [day]], active: true, today: day });
+    const otherDay = year.dayScores.value.get(earlier);
+    expect(row.cells.value[1].level.value).toBe('lvl4');
+    useChecksStore().checks[1][day] = { done: false };
+    expect(year.dayScores.value.get(day).done).toBe(0);
+    expect(year.dayScores.value.get(earlier)).toBe(otherDay);
+    expect(row.cells.value[1].level.value).toBe('');
+  });
+
   it('updates all date scopes on foreground and keeps a deliberately selected historical month', async () => {
     const week = setup(WeekSection), month = setup(TrackerSection), year = setup(CalendarSection);
     expect(week.durationFrom.value).toBe('2026-12-14');
@@ -83,6 +173,31 @@ describe('actual dashboard sections', () => {
     const week = setup(WeekSection);
     expect(week.durationScopeKey.value).toBe('2026-W02');
     expect(Number(week.weekNumber.value)).toBe(2);
+  });
+
+  it('counts only actual check-in days, suppresses empty rankings and shows tied best days', () => {
+    const plans = usePlansStore();
+    const checks = useChecksStore();
+    plans.plans = [];
+    checks.checks = {};
+    const week = setup(WeekSection);
+    expect(week.avg.value).toBeNull();
+    expect(week.plannedDays.value).toBe(0);
+    expect(week.bestDay.value).toBe('');
+    plans.plans = [{ ...habit, visibleFrom: '2026-12-14' }];
+    expect(week.plannedDays.value).toBe(7);
+    expect(week.activeDays.value).toBe(0);
+    expect(week.avg.value).toBe(0);
+    expect(week.bestDay.value).toBe('');
+    checks.checks = { 1: { '2026-12-14': { done: true }, '2026-12-16': { done: true } } };
+    expect(week.activeDays.value).toBe(2);
+    expect(week.bestDay.value).toBe('星期一、星期三');
+    plans.plans.push({ ...todo, scheduledDate: '2026-12-14' });
+    expect(week.bestDay.value).toBe('星期三');
+    plans.plans.pop();
+    for (let d = 14; d <= 20; d++) checks.checks[1]['2026-12-' + d] = { done: true };
+    expect(week.activeDays.value).toBe(7);
+    expect(week.bestDay.value).toBe('全周并列');
   });
 
   it('omits invisible and future plans from rankings and monthly check targets', async () => {
@@ -114,6 +229,33 @@ describe('actual dashboard sections', () => {
     expect(view.dayPopover.value.tasks.map((task: { id: number }) => task.id)).toEqual([2, 1]);
     const review = setup(DayReviewOverlay, { review: view.dayPopover.value, dayScores: view.dayScores.value });
     expect(review.yearGalaxyData.value[11]).toMatchObject({ totalTasks: 3, completedTasks: 2, completionRate: 67 });
+  });
+
+  it.each([
+    { nextId: 1, failure: false }, { nextId: 2, failure: true }, { nextId: 2, failure: false },
+  ])('does not dismiss a later calendar menu on completion of an old request %o', async ({ nextId, failure }) => {
+    const calendar = setup(CalendarSection);
+    calendar.openDayPopover(11, 20, {});
+    calendar.openActionMenu(todo, 10, 10);
+    let release!: () => void;
+    api.put.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      release = () => failure ? reject(new Error('offline')) : resolve({ done: true });
+    }));
+    const saving = calendar.onActionToggleDone();
+    calendar.closeActionMenu();
+    calendar.openActionMenu(nextId === 1 ? habit : todo, 10, 10);
+    const reopened = calendar.actionMenu.value;
+    release();
+    await saving;
+    expect(calendar.actionMenu.value).toBe(reopened);
+    expect(reopened).toMatchObject({ open: true, task: { id: nextId }, error: '' });
+    api.put.mockRejectedValueOnce(new Error('retry')).mockResolvedValueOnce({ done: true, actualMinutes: 125 });
+    await calendar.onActionEditMinutes(125);
+    expect(reopened.error).toContain('重试');
+    expect(calendar.actionMenu.value.open).toBe(true);
+    await calendar.onActionEditMinutes(125);
+    expect(calendar.actionMenu.value.open).toBe(false);
+    expect(api.put).toHaveBeenLastCalledWith('/checks', { planId: nextId, date: day, done: true, actualMinutes: 125 });
   });
 
   it('ignores a late failure after reopening the same day from the calendar', async () => {

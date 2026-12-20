@@ -8,11 +8,13 @@ import type {
   UserProfileTraitRecord,
 } from '@plainlist/shared';
 import {
-  toDateKey,
+  createReviewClock, toDateKey,
   userProfileAnalyzeSchema,
   userProfilePatchSchema,
   userProfileTraitIdParamSchema,
 } from '@plainlist/shared';
+import { env } from '../../config/env';
+import { profileRevision } from './corpus';
 import { pool } from '../../db/pool';
 import { withTransaction } from '../../db/transaction';
 import type { PoolConnection } from 'mysql2/promise';
@@ -23,7 +25,10 @@ function serviceError(status: number, message: string): Error & { status: number
   return Object.assign(new Error(message), { status });
 }
 
+// Pre-upgrade accounts without activity have no revision row and remain valid.
+const CURRENT_CORPUS = 'NOT EXISTS (SELECT 1 FROM user_profile_corpus c WHERE c.user_id = user_profile_traits.user_id AND c.revision <> c.analyzed_revision)';
 interface TraitRow {
+  current_corpus?: number;
   manual_title?: string | null;
   manual_impact_ratio?: string | number | null;
   id: number;
@@ -99,6 +104,10 @@ function mapEvidence(row: EvidenceRow): UserProfileEvidenceRecord {
 
 function mapTrait(row: TraitRow, evidence?: UserProfileEvidenceRecord[]): UserProfileTraitRecord {
   const userSummary = row.user_summary ?? null;
+  if (row.current_corpus === 0 || row.support_count === 0) {
+    row = { ...row, generated_summary: '', impact_ratio: 0, confidence: 0, support_count: 0, last_evidence_date: null };
+    if (evidence) evidence = [];
+  }
   return {
     id: row.id,
     traitKey: row.trait_key,
@@ -135,7 +144,7 @@ function mapRun(row: RunRow): UserProfileRunRecord {
 async function selectTraits(userId: number, db: Pick<PoolConnection, 'query'> = pool): Promise<TraitRow[]> {
   const [rows] = await db.query(
     `SELECT id, trait_key, title, manual_title, manual_impact_ratio, generated_summary, user_summary, impact_ratio, confidence,
-            support_count, enabled, last_evidence_date, updated_at
+            support_count, enabled, last_evidence_date, updated_at, ${CURRENT_CORPUS} AS current_corpus
      FROM user_profile_traits
      WHERE user_id = ?
      ORDER BY enabled DESC, COALESCE(manual_impact_ratio, impact_ratio) DESC, support_count DESC, updated_at DESC`,
@@ -149,17 +158,16 @@ async function selectLatestEvidence(userId: number, traitIds: number[], limitPer
     return new Map();
   }
 
+  // MySQL 5.7 lacks window functions. Bound each trait's index scan
+  // independently instead of loading its entire evidence history.
+  const latest = `SELECT e.id, e.trait_id, e.review_date, e.excerpt, e.observation, e.impact_note, e.weight, e.created_at
+    FROM user_profile_evidence e
+    WHERE e.user_id = ? AND e.trait_id = ?
+      AND NOT EXISTS (SELECT 1 FROM user_profile_corpus c WHERE c.user_id = e.user_id AND c.revision <> c.analyzed_revision)
+    ORDER BY e.review_date DESC, e.id DESC LIMIT ?`;
   const [rows] = await pool.query(
-    `SELECT id, trait_id, review_date, excerpt, observation, impact_note, weight, created_at
-     FROM (
-       SELECT e.*,
-              ROW_NUMBER() OVER (PARTITION BY e.trait_id ORDER BY e.review_date DESC, e.id DESC) AS row_num
-       FROM user_profile_evidence e
-       WHERE e.user_id = ? AND e.trait_id IN (${traitIds.map(() => '?').join(',')})
-     ) ranked
-     WHERE row_num <= ?
-     ORDER BY review_date DESC, id DESC`,
-    [userId, ...traitIds, limitPerTrait],
+    traitIds.length === 1 ? latest : traitIds.map(() => `(${latest})`).join(' UNION ALL ') + ' ORDER BY review_date DESC, id DESC',
+    traitIds.flatMap(id => [userId, id, limitPerTrait]),
   );
 
   const grouped = new Map<number, UserProfileEvidenceRecord[]>();
@@ -193,7 +201,8 @@ export async function listUserProfile(user: AuthenticatedUser): Promise<UserProf
   const traitRows = await selectTraits(user.id);
   const evidenceByTrait = await selectLatestEvidence(user.id, traitRows.map((row) => row.id));
   return {
-    traits: traitRows.map((row) => mapTrait(row, evidenceByTrait.get(row.id) ?? [])),
+    traits: traitRows.map((row) => mapTrait(row, evidenceByTrait.get(row.id) ?? []))
+      .filter(trait => trait.supportCount > 0 || trait.hasOverrides),
     lastRun: await selectLastRun(user.id),
   };
 }
@@ -207,7 +216,8 @@ export async function listTraitEvidence(
     `SELECT e.id, e.trait_id, e.review_date, e.excerpt, e.observation, e.impact_note, e.weight, e.created_at
      FROM user_profile_evidence e
      INNER JOIN user_profile_traits t ON t.id = e.trait_id
-     WHERE e.user_id = ? AND e.trait_id = ? AND t.user_id = ?
+     WHERE e.user_id = ? AND e.trait_id = ? AND t.user_id = ? AND t.support_count > 0
+       AND NOT EXISTS (SELECT 1 FROM user_profile_corpus c WHERE c.user_id = e.user_id AND c.revision <> c.analyzed_revision)
      ORDER BY e.review_date DESC, e.id DESC`,
     [user.id, id, user.id],
   );
@@ -263,7 +273,7 @@ export async function updateUserProfileTrait(
 
   const [rows] = await pool.query(
     `SELECT id, trait_key, title, manual_title, manual_impact_ratio, generated_summary, user_summary, impact_ratio, confidence,
-            support_count, enabled, last_evidence_date, updated_at
+            support_count, enabled, last_evidence_date, updated_at, ${CURRENT_CORPUS} AS current_corpus
      FROM user_profile_traits
      WHERE id = ? AND user_id = ?`,
     [id, user.id],
@@ -381,7 +391,7 @@ export async function loadProfileCorpus(userId: number): Promise<ProfileFact[]> 
     pushFact(facts, {
       date: asDateKey(item.date_key),
       kind: 'activity',
-      text: item.title || item.summary || '',
+      text: item.summary || item.title || '',
       baseWeight: 0.58,
     });
   }
@@ -517,7 +527,8 @@ async function recordRun(
 
 export async function analyzeUserProfile(user: AuthenticatedUser, payload: unknown): Promise<UserProfileAnalyzeResponse> {
   userProfileAnalyzeSchema.parse(payload ?? {});
-  const today = toDateKey(new Date());
+  const today = createReviewClock({ timezone: env.APP_TIME_ZONE }).currentDateKey();
+  const revision = await profileRevision(user.id);
   const corpus = await loadProfileCorpus(user.id);
   const reviews = corpus
     .filter((fact) => fact.kind === 'diary')
@@ -544,9 +555,14 @@ export async function analyzeUserProfile(user: AuthenticatedUser, payload: unkno
   try {
     return await withTransaction(async db => {
       await db.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [user.id]);
+      if (await profileRevision(user.id, db) !== revision) {
+        throw serviceError(409, '分析期间活动来源已改变，请重新分析。');
+      }
       await db.query('DELETE FROM user_profile_evidence WHERE user_id = ?', [user.id]);
       for (const candidate of candidates) await insertEvidence(db, user.id, candidate);
       await refreshTraitAggregates(db, user.id);
+      await db.query("UPDATE user_profile_traits SET generated_summary = '' WHERE user_id = ? AND support_count = 0", [user.id]);
+      await db.query('UPDATE user_profile_corpus SET analyzed_revision = revision WHERE user_id = ?', [user.id]);
       await recordRun(db, user.id, fromDate, toDate, 'success', candidates.length);
       const traits = await selectTraits(user.id, db);
       return {
@@ -575,12 +591,12 @@ export async function loadEnabledProfileTraitsForIntake(
 ): Promise<UserProfileTraitRecord[]> {
   const [rows] = await pool.query(
     `SELECT id, trait_key, title, manual_title, manual_impact_ratio, generated_summary, user_summary, impact_ratio, confidence,
-            support_count, enabled, last_evidence_date, updated_at
+            support_count, enabled, last_evidence_date, updated_at, ${CURRENT_CORPUS} AS current_corpus
      FROM user_profile_traits
-     WHERE user_id = ? AND enabled = 1 AND support_count > 0 AND COALESCE(manual_impact_ratio, impact_ratio) > 0
+     WHERE user_id = ? AND ${CURRENT_CORPUS} AND enabled = 1 AND support_count > 0 AND COALESCE(manual_impact_ratio, impact_ratio) > 0
      ORDER BY COALESCE(manual_impact_ratio, impact_ratio) DESC, confidence DESC, support_count DESC
      LIMIT ?`,
     [userId, limit],
   );
-  return Array.isArray(rows) ? (rows as TraitRow[]).map((row) => mapTrait(row)) : [];
+  return Array.isArray(rows) ? (rows as TraitRow[]).map((row) => mapTrait(row)).filter(trait => trait.supportCount > 0) : [];
 }

@@ -32,6 +32,7 @@ contextBridge.exposeInMainWorld('plainlistDesktop', {
     scan: (ticket, bootstrapWindow) => ipcRenderer.invoke('chatgpt-local-sync:scan', ticket, bootstrapWindow),
     acknowledge: (ticket, completed, summary, options) => ipcRenderer.invoke('chatgpt-local-sync:acknowledge', ticket, completed, summary, options),
     setPaused: (ticket, paused) => ipcRenderer.invoke('chatgpt-local-sync:set-paused', ticket, paused),
+    confirmDisconnect: (ticket) => ipcRenderer.invoke('chatgpt-local-sync:confirm-disconnect', ticket),
     disable: (ticket) => ipcRenderer.invoke('chatgpt-local-sync:disable', ticket),
     onSyncRequested: (ticket, listener) => {
       const callback = (_event, current, reason) => { if (ticket === current) listener(reason); };

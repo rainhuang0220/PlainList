@@ -109,12 +109,14 @@ export interface AuthenticatedUser {
 }
 
 export interface AuthAccount {
+  timeZone?: string;
   userId?: number;
   username: string;
   isAdmin: boolean;
 }
 
 export interface AuthSuccessResponse {
+  timeZone?: string;
   userId: number;
   token: string;
   username: string;
@@ -390,6 +392,8 @@ export type ChatgptConnectionDisplayState =
   | 'ready';
 
 export interface ChatgptActivityConnectionView {
+  generation?: number;
+  issues?: import('../schemas/chatgpt-activity').ArchiveIssue[];
   syncState?: import('../schemas/chatgpt-activity').SyncState;
   lastActivityMethod?: WeeklyReviewRuntime['activityMethod'];
   status: 'not_connected' | 'connected' | 'bootstrapping';

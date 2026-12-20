@@ -11,7 +11,7 @@ import {
   aiIntakeDiscardedSchema,
   aiIntakeItemSchema,
   aiIntakeRequestSchema,
-  toDateKey,
+  createReviewClock,
 } from '@plainlist/shared';
 import {
   applyScheduleCorrections,
@@ -25,6 +25,7 @@ import {
 } from '@plainlist/shared';
 import { aiProviderConfigured, chatComplete, extractJsonObject, repairTruncatedJson, stripModelArtifacts } from '../ai-shared/llm';
 import { assertAiConfigured, resolveAiConfigForUser, resolveIntakeAiConfigForUser, resolveIntakeTimeout } from './settings';
+import { env } from '../../config/env';
 import { buildUserProfileHints } from '../user-profile/hints';
 import { loadEnabledProfileTraitsForIntake } from '../user-profile/service';
 
@@ -394,13 +395,22 @@ function normalizeAiResponse(raw: unknown): {
 async function requestModelIntake(text: string, referenceDate: string, userId: number) {
   const aiConfig = assertAiConfigured(await resolveIntakeAiConfigForUser(userId));
   const intakeTimeoutMs = resolveIntakeTimeout(aiConfig.timeoutMs);
-  const profileHint = buildUserProfileHints(await loadEnabledProfileTraitsForIntake(userId));
+  const readHints = async () => buildUserProfileHints(await loadEnabledProfileTraitsForIntake(userId));
+  const profileHint = await readHints();
+  // A response already sent upstream cannot be recalled. Do not publish it or
+  // resend its prompt if a source was withdrawn during a provider request.
+  async function verifyHints() {
+    if (profileHint && await readHints() !== profileHint) {
+      throw serviceError(409, '画像依据已改变，请重新整理。');
+    }
+  }
   const baseRequest = {
     temperature: 0.15,
     maxTokens: 8192,
     jsonResponse: false,
     thinkingMode: 'disabled' as const,
     timeoutMs: intakeTimeoutMs,
+    beforeRetry: verifyHints,
   };
 
   let result = await chatComplete(aiConfig, {
@@ -409,6 +419,7 @@ async function requestModelIntake(text: string, referenceDate: string, userId: n
     user: buildUserPrompt(text, referenceDate, profileHint),
   });
 
+  await verifyHints();
   let parsed = safeJsonParse(result.text);
   if (parsed === null) {
     console.warn('[ai-intake] AI_INTAKE_JSON_RETRY');
@@ -430,6 +441,7 @@ async function requestModelIntake(text: string, referenceDate: string, userId: n
         '"""',
       ].join('\n'),
     });
+    await verifyHints();
     parsed = safeJsonParse(result.text);
   }
   const normalized = normalizeAiResponse(parsed);
@@ -459,7 +471,7 @@ async function requestModelIntake(text: string, referenceDate: string, userId: n
 
 export async function generateAiIntake(user: AuthenticatedUser, payload: unknown): Promise<AiIntakeResponse> {
   const input = aiIntakeRequestSchema.parse(payload);
-  const referenceDate = input.referenceDate ?? toDateKey(new Date());
+  const referenceDate = input.referenceDate ?? createReviewClock({ timezone: env.APP_TIME_ZONE }).currentDateKey();
   const generatedAt = new Date().toISOString();
   const trimmedText = input.text.trim();
 

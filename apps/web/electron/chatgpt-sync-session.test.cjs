@@ -268,3 +268,25 @@ test('a versioned legacy file also requires explicit reauthorization', async (t)
   assert.equal((await sync.chooseDirectory(ticket)).status, 'enabled');
   assert.equal((await sync.status(ticket)).rootName, 'library-a');
 });
+
+test('reports invalid archives without paths and retries a pending disconnect only for its owner', async t => {
+  const { login, sync, scan, create, files } = harness(t);
+  const ticket = login();
+  await sync.chooseDirectory(ticket);
+  scan.mock.mockImplementationOnce(async () => ({
+    archives: [], issues: [{ code: 'missing_conversation_id', path: '/private/broken.json', retryable: false }],
+  }));
+  const result = await sync.scan(ticket);
+  assert.equal(result.checked, 1);
+  assert.equal(result.skipped, 1);
+  assert.deepEqual(result.issues, ['missing_conversation_id']);
+  assert.ok(!JSON.stringify(result).includes('private'));
+  await sync.disable(ticket);
+  assert.ok(!files.get(stateFile).includes('library-a'));
+  const after = create();
+  assert.equal((await after.scan(login(bob, after))).pendingDisconnect, false);
+  const next = login(alice, after);
+  assert.equal((await after.scan(next)).pendingDisconnect, true);
+  await after.confirmDisconnect(next);
+  assert.equal((await after.scan(next)).pendingDisconnect, false);
+});

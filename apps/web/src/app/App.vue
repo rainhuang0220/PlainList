@@ -77,17 +77,17 @@
         </div>
       </nav>
 
-      <div v-if="dashboardError" class="dashboard-error session-state" role="alert">
-        <p>{{ coreLoaded ? '当前显示上次加载的数据。' : '计划或打卡记录暂时无法加载。' }}</p>
-        <button @click="loadDashboard">重试加载</button>
+      <div v-if="dashboardError" class="dashboard-error" :class="coreLoaded ? 'sync-warning' : 'session-state'" role="alert">
+        <p>{{ coreLoaded ? '同步失败，部分数据可能已过期。上次同步 ' + lastSync : '计划或打卡记录暂时无法加载。' }}</p>
+        <button @click="loadDashboard()">重试加载</button>
       </div>
       <template v-if="coreLoaded">
-        <ClockSection @today="scrollTo('s2')" id="s1" class="app-section" style="--section-delay: 0ms" @vue:mounted="loaded('s1')" />
-        <PlansSection ref="daySection" id="s2" class="app-section" style="--section-delay: 70ms" @vue:mounted="loaded('s2')" />
+        <DashboardSection :loader="ClockSection" @today="scrollTo('s2')" id="s1" class="app-section" style="--section-delay: 0ms" @ready="loaded" />
+        <DashboardSection :loader="PlansSection" ref="daySection" id="s2" class="app-section" style="--section-delay: 70ms" @ready="loaded" />
         <template v-for="item in historySections" :key="item.id">
-          <component :is="item.view" v-if="mounted.has(item.id)"
-                     v-bind="item.id === 's5' ? { active: activeSection === item.id } : {}"
-                     :id="item.id" class="app-section" @vue:mounted="loaded(item.id)" />
+          <DashboardSection :loader="item.view" v-if="mounted.has(item.id)"
+                            v-bind="item.id === 's5' ? { active: activeSection === item.id } : {}"
+                            :id="item.id" class="app-section" @ready="loaded" />
           <div v-else :id="item.id" data-placeholder="true" class="history-placeholder" aria-hidden="true"></div>
         </template>
       </template>
@@ -115,8 +115,11 @@
 </template>
 
 <script setup lang="ts">
+import { businessNow, setBusinessZone } from '@/shared/clock/businessTime';
+import { getAppDayClock } from '@/shared/clock/localDayClock';
+import { useForegroundRefresh } from './foregroundRefresh';
 import type { AuthAccount } from '@plainlist/shared';
-import { computed, defineAsyncComponent, h, onMounted, ref, watch, type Component } from 'vue';
+import { computed, defineAsyncComponent, onMounted, ref, watch, type Component } from 'vue';
 import { useAuthStore } from '@/features/auth/model/useAuthStore';
 import { useChecksStore } from '@/features/checks/model/useChecksStore';
 import { useLocaleStore } from '@/features/locale/model/useLocaleStore';
@@ -130,22 +133,17 @@ import { useDurationChartPrefsStore } from '@/features/duration-stats/useDuratio
 import { productDownloadHref } from '@/features/download/recommendPlatform';
 import { useCompactLayout } from '@/shared/ui/useCompactLayout';
 import { useSectionNavigation } from '@/shared/ui/useSectionNavigation';
+import DashboardSection from '@/shared/ui/DashboardSection.vue';
 import LazyFailure from '@/shared/ui/LazyFailure.vue';
 import { isNativePlatform } from '@/shared/platform';
 import UserMenu from '@/components/settings/UserMenu.vue';
 import AuthTerminal from '@/components/auth/AuthTerminal.vue';
 import AuthGraphic from '@/components/auth/AuthGraphic.vue';
 
-// Keep the next viewport out of the observer while section code is in flight.
-// Without a placeholder every async section briefly collapses to zero height.
-const loadingSection = {
-  inheritAttrs: false,
-  render: () => h('div', { class: 'history-placeholder', role: 'status' }, '正在加载…'),
-};
-function lazy<T extends Component>(loader: () => Promise<{ default: T }>, section = false) {
+function lazy<T extends Component>(loader: () => Promise<{ default: T }>) {
   return defineAsyncComponent<T>({
     loader, errorComponent: LazyFailure,
-    loadingComponent: section ? loadingSection : undefined, delay: 0,
+    delay: 0,
     onError(_, retry, fail, count) { if (count === 1) retry(); else fail(); },
   });
 }
@@ -153,11 +151,11 @@ function lazy<T extends Component>(loader: () => Promise<{ default: T }>, sectio
 const UserSettingsPanel = lazy(() => import('@/components/settings/UserSettingsPanel.vue'));
 const Marketplace = lazy(() => import('@/components/plugins/Marketplace.vue'));
 const WidgetPanel = lazy(() => import('@/components/plugins/WidgetPanel.vue'));
-const CalendarSection = lazy(() => import('@/views/sections/CalendarSection.vue'), true);
-const ClockSection = lazy(() => import('@/views/sections/ClockSection.vue'), true);
-const PlansSection = lazy(() => import('@/views/sections/PlansSection.vue'), true);
-const TrackerSection = lazy(() => import('@/views/sections/TrackerSection.vue'), true);
-const WeekSection = lazy(() => import('@/views/sections/WeekSection.vue'), true);
+const CalendarSection = () => import('@/views/sections/CalendarSection.vue');
+const ClockSection = () => import('@/views/sections/ClockSection.vue');
+const PlansSection = () => import('@/views/sections/PlansSection.vue');
+const TrackerSection = () => import('@/views/sections/TrackerSection.vue');
+const WeekSection = () => import('@/views/sections/WeekSection.vue');
 const ChatgptActivitySyncAgent = lazy(() => import('@/components/chatgpt/ChatgptActivitySyncAgent.vue'));
 const historySections = [
   { id: 's3', view: WeekSection },
@@ -167,7 +165,7 @@ const historySections = [
 
 defineProps<{ notice?: string }>();
 const emit = defineEmits<{ signedOut: [message: string] }>();
-const daySection = ref<InstanceType<typeof PlansSection> | null>(null);
+const daySection = ref<InstanceType<typeof DashboardSection> | null>(null);
 const logoutDialog = ref<HTMLDialogElement>();
 const signingOut = ref(false);
 const downloadHref = productDownloadHref();
@@ -227,29 +225,57 @@ function t(key: string, fallback: string) {
 }
 
 
+const lastSync = ref('');
 let dashboardLoadSeq = 0;
 
+useForegroundRefresh(() => {
+  if (!coreLoaded.value || signingOut.value || !auth.isLoggedIn || auth.expired) return false;
+  reminders.syncPaused = true;
+  return true;
+}, loadDashboard);
+
 async function loadDashboard() {
+  if (!auth.isLoggedIn || signingOut.value) return;
   const seq = ++dashboardLoadSeq;
+  const { sessionVersion, userId } = auth;
+  const current = () => seq === dashboardLoadSeq && sessionVersion === auth.sessionVersion
+    && !signingOut.value && !auth.expired;
   // Show shell immediately so a hung API/plugin can't leave a white screen.
   // Also required after login: auth children unmount once isLoggedIn flips, so
   // we must not rely on their @login emit (it can fire after unmount).
   dashboardReady.value = true;
-  isDashboardLoading.value = true;
+  isDashboardLoading.value = !coreLoaded.value;
 
   dashboardError.value = false;
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = now.getMonth() + 1;
   try {
+    if (coreLoaded.value) {
+      reminders.syncPaused = true;
+      const me = await get<AuthAccount>('/auth/me');
+      if (!current()) return;
+      if (userId ? me.userId !== userId : me.username !== auth.currentUser) {
+        auth.expired = true;
+        return;
+      }
+      setBusinessZone(me.timeZone);
+      getAppDayClock().handleForeground();
+      auth.isAdmin = me.isAdmin;
+      auth.currentUser = me.username;
+    }
+    const now = businessNow();
+    const year = now.getFullYear();
+    const month = now.getMonth() + 1;
     await Promise.all([
       plans.fetch(),
       checks.fetchMonth(year, month),
       checks.fetchMonth(month === 1 ? year - 1 : year, month === 1 ? 12 : month - 1),
     ]);
-    if (seq === dashboardLoadSeq) coreLoaded.value = true;
+    if (!current()) return;
+    if (coreLoaded.value) await reminders.afterRefresh(userId);
+    if (!current()) return;
+    coreLoaded.value = true;
+    lastSync.value = new Date().toLocaleString();
   } catch {
-    if (seq === dashboardLoadSeq && !auth.expired) dashboardError.value = true;
+    if (current()) dashboardError.value = true;
   } finally {
     if (seq === dashboardLoadSeq) isDashboardLoading.value = false;
   }
@@ -321,7 +347,7 @@ async function restoreLogin() {
     const me = await get<AuthAccount>('/auth/me');
     if (sessionVersion !== auth.sessionVersion || signingOut.value) return;
     if (!me.username) throw new Error('Invalid account');
-    await auth.setAuth(token, me.username, me.isAdmin, me.userId);
+    await auth.setAuth(token, me.username, me.isAdmin, me.userId, me.timeZone);
   } catch {
     if (sessionVersion === auth.sessionVersion && !auth.expired) restoreError.value = true;
   }
@@ -334,6 +360,13 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.sync-warning {
+  position: fixed; z-index: 49; top: calc(60px + env(safe-area-inset-top, 0px)); left: 50%;
+  transform: translateX(-50%); width: min(440px, 94vw); padding: 4px 12px;
+  display: flex; gap: 8px; align-items: center; font-size: 13px;
+  background: var(--surface); color: var(--dark); border: 1px solid var(--faint); border-radius: 8px;
+}
+.sync-warning button { flex-shrink: 0; min-height: 44px; text-decoration: underline; }
 .logout-dialog { border: none; padding: 24px; border-radius: 12px; }
 .logout-dialog::backdrop { background: #f7f6f3; }
 .auth-notice {

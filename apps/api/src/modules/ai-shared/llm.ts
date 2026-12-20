@@ -7,6 +7,7 @@ export interface ChatRequest {
   temperature?: number;
   maxTokens?: number;
   jsonResponse?: boolean;
+  beforeRetry?: () => Promise<void>;
   /** Override user/env timeout for this call (e.g. AI intake needs longer than ping). */
   timeoutMs?: number;
   /** DeepSeek V4: explicitly disable/enable thinking mode (default off for deepseek-v4-*). */
@@ -310,6 +311,7 @@ async function callOpenAi(config: ResolvedAiConfig, request: ChatRequest): Promi
         return await callOpenAiOnce(config, request, timeoutMs, true, thinkingMode ?? null);
       } catch (error) {
         if (shouldRetryOpenAiWithoutJson(error)) {
+          await request.beforeRetry?.();
           return await callOpenAiOnce(config, request, timeoutMs, false, thinkingMode ?? null);
         }
         throw error;
@@ -320,6 +322,7 @@ async function callOpenAi(config: ResolvedAiConfig, request: ChatRequest): Promi
       return await callOpenAiOnce(config, request, timeoutMs, false, thinkingMode ?? null);
     } catch (error) {
       if (thinkingMode && shouldRetryOpenAiWithoutThinking(error)) {
+        await request.beforeRetry?.();
         return await callOpenAiOnce(config, request, timeoutMs, false, null);
       }
       throw error;

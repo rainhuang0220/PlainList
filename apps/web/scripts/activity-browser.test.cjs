@@ -77,3 +77,20 @@ test('a locally paused desktop can retry the server status without restarting th
   assert.equal(reports, 2);
   assert.equal(await page.evaluate(() => window.scanCount), 1);
 });
+
+test('a revoked profile marker leaves the page even if the refresh fails', async t => {
+  let failed = false;
+  const page = await setup(t, path => {
+    if (path === '/user-profile') return failed ? { status: 503, json: { error: 'offline' } } : {
+      json: { traits: [{ id: 4, traitKey: 'user_portrait', title: '画像', generatedSummary: 'XYZ-portrait',
+        effectiveSummary: 'XYZ-portrait', supportCount: 1, impactRatio: 0.5 }] },
+    };
+  });
+  await page.locator('.user-menu-trigger').click();
+  await page.locator('.user-menu-item').nth(1).click();
+  await page.getByText('XYZ-portrait').waitFor();
+  failed = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('chatgpt-activity:synced')));
+  await page.locator('.profile-error').waitFor();
+  assert.equal((await page.locator('.profile-settings').innerText()).includes('XYZ-portrait'), false);
+});

@@ -113,12 +113,13 @@ export function normalizeDailyFacts(date: string, facts: ChatgptJournalFact[]): 
     const sentence = item.sentence as string;
     const name = topicName(`${sentence} ${item.fact.summary ?? ''} ${item.fact.title}`, item.fact.topic);
     if (INTERNAL.test(name) || TITLE_LIKE.test(name)) continue;
-    const existing = groups.get(name);
+    // A plan for the same project must not inherit a completed topic's status.
+    const key = JSON.stringify([name, item.status]);
+    const existing = groups.get(key);
     if (!existing) {
-      groups.set(name, { name, status: item.status, facts: [sentence] });
+      groups.set(key, { name, status: item.status, facts: [sentence] });
       continue;
     }
-    if (importance(item.status) < importance(existing.status)) existing.status = item.status;
     if (existing.facts.length < 2 && !existing.facts.includes(sentence)) existing.facts.push(sentence);
   }
 

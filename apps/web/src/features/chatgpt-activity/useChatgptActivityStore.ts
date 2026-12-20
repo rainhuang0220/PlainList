@@ -2,6 +2,7 @@ import type { ChatgptActivityConnectionView } from '@plainlist/shared';
 import { defineStore } from 'pinia';
 import { ref, watch } from 'vue';
 import { useAuthStore } from '@/features/auth/model/useAuthStore';
+import { useUserProfileStore } from '@/features/user-profile/model/useUserProfileStore';
 import { useApi } from '@/shared/api/useApi';
 
 // Older Android WebViews support AbortSignal but lack throwIfAborted().
@@ -18,6 +19,7 @@ export interface ChatgptDailyJournal {
 
 export const useChatgptActivityStore = defineStore('chatgpt-activity', () => {
   const auth = useAuthStore();
+  const profile = useUserProfileStore();
   const { get, del } = useApi();
   let exclusions = 0;
   const journals = ref<Record<string, ChatgptDailyJournal>>({});
@@ -49,6 +51,7 @@ export const useChatgptActivityStore = defineStore('chatgpt-activity', () => {
     const signal = auth.sessionSignal;
     await del(`/chatgpt-activity/sources/${source.id}/days/${source.date}`);
     checkSession(signal);
+    profile.invalidateSuggestions();
     exclusions++;
     delete journals.value[source.date];
   }

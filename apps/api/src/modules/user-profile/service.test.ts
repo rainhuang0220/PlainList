@@ -108,3 +108,35 @@ describe('user profile self-write and history scope', () => {
     expect(JSON.stringify(query.mock.calls)).not.toContain('99');
   });
 });
+
+it('rejects stale analysis before replacing evidence when a source changes during the corpus read', async () => {
+  vi.clearAllMocks();
+  query.mockReset().mockImplementation(async (sql: string) => {
+    if (/SELECT revision FROM user_profile_corpus/.test(sql)) return [[{ revision: /FOR UPDATE/.test(sql) ? 42 : 41 }]];
+    if (/FROM activity_facts/.test(sql)) return [[{ date_key: '2026-09-01', title: '撤销 XYZ' }]];
+    return [[]];
+  });
+  db.query.mockImplementation((...args) => query(...args));
+  await expect(analyzeUserProfile(user, {})).rejects.toMatchObject({ status: 409 });
+  expect(db.rollback).toHaveBeenCalledOnce();
+  expect(query.mock.calls.some(([sql]) => /DELETE FROM user_profile_evidence|SET analyzed_revision/.test(sql))).toBe(false);
+  expect(JSON.stringify(query.mock.calls)).not.toContain('XYZ');
+});
+
+it('removes evidence and suggestions but keeps user fields when a corpus is stale or has no support', async () => {
+  const { loadEnabledProfileTraitsForIntake, listUserProfile } = await import('./service');
+  for (const [support_count, current_corpus] of [[3, 0], [0, 1]]) {
+    query.mockReset().mockImplementation(async (sql: string) => {
+      if (/SELECT id, trait_key/.test(sql)) return [[{
+        id: 8, trait_key: 'user_portrait', title: '用户画像', generated_summary: 'XYZ', user_summary: '手动',
+        manual_title: '编辑标题', manual_impact_ratio: 0.25, support_count, current_corpus, enabled: 1,
+      }]];
+      if (/FROM user_profile_evidence/.test(sql)) return [[{ id: 4, trait_id: 8, excerpt: 'XYZ' }]];
+      return [[]];
+    });
+    const page = await listUserProfile(user);
+    expect(JSON.stringify(page)).not.toContain('XYZ');
+    expect(page.traits[0]).toMatchObject({ effectiveSummary: '手动', title: '编辑标题', impactRatio: 0.25, evidence: [] });
+    await expect(loadEnabledProfileTraitsForIntake(user.id)).resolves.toEqual([]);
+  }
+});

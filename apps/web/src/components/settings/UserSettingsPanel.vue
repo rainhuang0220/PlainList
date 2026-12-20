@@ -59,8 +59,8 @@
             </div>
             <div v-if="reminders.owner" class="us-account-row">
               <span>本机待办提醒（仅未完成的定时任务，退出时取消）</span>
-              <button type="button" :disabled="reminders.busy" @click="reminders.toggle">
-                {{ reminders.enabled ? '关闭提醒' : '开启提醒' }}
+              <button type="button" :disabled="reminders.busy && !reminders.waiting" @click="reminders.toggle">
+                {{ reminders.waiting ? '取消开启' : reminders.enabled ? '关闭提醒' : '开启提醒' }}
               </button>
             </div>
             <p v-if="reminders.enabled && isAndroid()" class="us-account-hint">

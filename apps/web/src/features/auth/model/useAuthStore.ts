@@ -1,3 +1,5 @@
+import { setBusinessZone } from '@/shared/clock/businessTime';
+import { getAppDayClock } from '@/shared/clock/localDayClock';
 import { defineStore } from 'pinia';
 import { computed, ref, shallowRef } from 'vue';
 import { clearToken, getToken, setToken } from '@/shared/auth/tokenStorage';
@@ -26,7 +28,9 @@ export const useAuthStore = defineStore('auth', () => {
     if (version === sessionVersion.value) token.value = saved;
   }
 
-  function setAuth(nextToken: string, user: string, admin: boolean, id?: number) {
+  function setAuth(nextToken: string, user: string, admin: boolean, id?: number, timeZone?: string) {
+    setBusinessZone(timeZone);
+    getAppDayClock().handleForeground();
     controller.value.abort();
     controller.value = new AbortController();
     sessionVersion.value++;

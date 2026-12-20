@@ -1,4 +1,7 @@
+import { archiveIssueSchema, type ArchiveIssue } from '@plainlist/shared';
+import { businessNow } from '../../shared/clock/businessTime';
 export interface SyncSummary {
+  issues?: ArchiveIssue[];
   checked: number;
   changed: number;
   skipped: number;
@@ -11,6 +14,8 @@ export interface SyncSummary {
 }
 
 interface SyncScan {
+  issues?: string[];
+  pendingDisconnect?: boolean;
   status: 'enabled' | 'paused' | 'disabled' | 'unavailable';
   scanId?: string;
   checked: number;
@@ -23,7 +28,7 @@ interface SyncScan {
       sourceExternalId: string;
       occurredAt: string;
       dateKey?: string;
-      localFacts?: Array<{ dateKey: string }>;
+      localFacts?: Array<{ dateKey: string; title?: string; completed?: boolean }>;
       dailySemanticFacts?: Array<{ dateKey: string }>;
     };
   }>;
@@ -75,8 +80,29 @@ async function postWithBackoff(input: SyncInput, digest: unknown) {
   throw lastError;
 }
 
+// Keep a whole day together. The extractor selects at most three facts per
+// day, leaving room in the compact schema and the HTTP body limit.
+export function digestBatches(item: SyncScan['digests'][number]) {
+  const { digest } = item;
+  const days = [...new Set([...(digest.localFacts ?? []), ...(digest.dailySemanticFacts ?? [])]
+    .map(fact => fact.dateKey))].sort();
+  const count = Math.ceil(days.length / 6);
+  if (count < 2) return [digest];
+  return Array.from({ length: count }, (_, index) => {
+    const slice = new Set(days.slice(index * 6, (index + 1) * 6));
+    const localFacts = digest.localFacts?.filter(fact => slice.has(fact.dateKey)) ?? [];
+    const dailySemanticFacts = digest.dailySemanticFacts?.filter(fact => slice.has(fact.dateKey)) ?? [];
+    return {
+      ...digest, localFacts, dailySemanticFacts,
+      activities: localFacts.map(fact => fact.title),
+      outputs: localFacts.filter(fact => fact.completed).map(fact => fact.title),
+      batch: { index, count, uploadId: item.hash },
+    };
+  });
+}
+
 function localYesterday(): string {
-  const date = new Date();
+  const date = businessNow();
   date.setDate(date.getDate() - 1);
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
@@ -102,7 +128,10 @@ export async function syncChatgptActivity(input: SyncInput) {
   let activities = 0;
   let processed = 0;
   let cursor = 0;
+  const issues = [...new Set((result.issues ?? []).map(code =>
+    archiveIssueSchema.safeParse(code).data ?? 'invalid_archive'))];
   const summary = () => ({
+    issues,
     checked: Number(result.checked || 0),
     changed: Number(result.changed || 0),
     skipped: Number(result.skipped || 0),
@@ -118,10 +147,12 @@ export async function syncChatgptActivity(input: SyncInput) {
     while (!stopped && cursor < digests.length) {
       input.signal?.throwIfAborted();
       const item = digests[cursor++];
-      const response = await postWithBackoff(input, item.digest);
-      input.signal?.throwIfAborted();
-      activities += Number(response.factCount || 0);
-      for (const date of response.affectedDates ?? []) affectedDates.add(date);
+      for (const batch of digestBatches(item)) {
+        const response = await postWithBackoff(input, batch);
+        input.signal?.throwIfAborted();
+        activities += Number(response.factCount || 0);
+        for (const date of response.affectedDates ?? []) affectedDates.add(date);
+      }
       processed += 1;
       await input.acknowledge(input.userScope, [{
         conversationId: item.digest.sourceExternalId,
@@ -150,7 +181,7 @@ export async function syncChatgptActivity(input: SyncInput) {
     historicalBootstrap: Boolean(result.bootstrap),
   });
   input.signal?.throwIfAborted();
-  await input.acknowledge(input.userScope, [], summary(), options(result.status === 'enabled' && Boolean(result.bootstrap)));
+  await input.acknowledge(input.userScope, [], summary(), options(result.status === 'enabled' && !issues.length && Boolean(result.bootstrap)));
   input.signal?.throwIfAborted();
   return { status: result.status, ...summary() };
 }

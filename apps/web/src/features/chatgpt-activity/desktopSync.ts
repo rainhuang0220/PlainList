@@ -1,4 +1,4 @@
-import type { SyncState } from '@plainlist/shared';
+import type { ChatgptActivityConnectionView, SyncState } from '@plainlist/shared';
 import { shallowRef } from 'vue';
 import type { useApi } from '@/shared/api/useApi';
 import { syncChatgptActivity, type SyncInput, type SyncSummary } from './syncChatgptActivity';
@@ -12,6 +12,7 @@ interface DesktopSyncBridge {
   chooseDirectory(ticket: string): Promise<{ canceled?: boolean }>;
   setPaused(ticket: string, paused: boolean): Promise<unknown>;
   disable(ticket: string): Promise<unknown>;
+  confirmDisconnect?(ticket: string): Promise<void>;
   status(ticket: string): Promise<{
     status: 'enabled' | 'paused' | 'disabled';
     rootName: string | null;
@@ -33,15 +34,51 @@ export const syncProgress = shallowRef<SyncSummary>();
 // Keep a failed control update across panel switches, scoped to the active ticket.
 export const controlReportPending = shallowRef(false);
 
+let control: ((ticket: string, state: 'paused' | 'disabled') => Promise<void>) | undefined;
+export async function reportDesktopControl(ticket: string, state: 'paused' | 'disabled') {
+  if (syncTicket.value !== ticket || !control) return;
+  await control(ticket, state);
+}
+
 export function startDesktopSync(input: {
   bridge: DesktopSyncBridge;
   userId: number;
   token: string;
   post: ReturnType<typeof useApi>['post'];
+  get: ReturnType<typeof useApi>['get'];
   target: EventTarget;
 }) {
   const { bridge, userId, token, post, target } = input;
   let closed = false;
+  let generation = 0;
+  let sequence = 0;
+  let enabled = false;
+  let transitionId = 0;
+  const connectionPath = '/chatgpt-activity/connection';
+
+  async function transition(state: 'enabled' | 'paused' | 'disabled', signal?: AbortSignal) {
+    const request = ++transitionId;
+    const current = await input.get<ChatgptActivityConnectionView>(connectionPath, signal);
+    if (closed || request !== transitionId || signal?.aborted) return;
+    // Allocate before posting. An interrupted enable might still reach the
+    // server after a pause, even when the GET hasn't observed it yet.
+    generation = Math.max(current.generation ?? 0, generation) + 1;
+    const result = await post<ChatgptActivityConnectionView>(connectionPath, { syncState: state, generation }, signal);
+    if (closed || request !== transitionId || signal?.aborted) return;
+    if (result.generation !== undefined && (result.generation !== generation ||
+        (state === 'enabled' ? result.status !== 'connected' : result.syncState !== state))) {
+      throw new Error('Desktop connection changed');
+    }
+    enabled = state === 'enabled';
+    sequence = 0;
+    if (state === 'disabled' && ticket) await bridge.confirmDisconnect?.(ticket);
+  }
+  async function notifyControl(id: string, state: 'paused' | 'disabled') {
+    if (closed || ticket !== id) return;
+    let failed = false;
+    try { await transition(state); } catch { failed = true; }
+    if (!closed && ticket === id && syncState.value === state) controlReportPending.value = failed;
+  }
   let paused = false;
   let ticket: string | null = null;
   let controller: AbortController | null = null;
@@ -63,6 +100,9 @@ export function startDesktopSync(input: {
     syncState.value = 'processing';
     syncProgress.value = undefined;
     let incomplete = false;
+    let unavailable = false;
+    let pendingDisconnect = false;
+    let ordered = enabled;
     let checkpointed = false;
     let finalReportFailed = false;
     let reports = Promise.resolve();
@@ -70,7 +110,12 @@ export function startDesktopSync(input: {
       reports = reports.then(async () => {
         if (signal.aborted) return;
         try {
-          await post('/chatgpt-activity/connection', payload, signal);
+          if (!ordered) throw new Error('Connection transition pending');
+          const result = await post<ChatgptActivityConnectionView>(connectionPath,
+            { ...payload, generation, sequence: ++sequence }, signal);
+          if (result.generation !== undefined && result.generation !== generation) {
+            throw new Error('Connection changed');
+          }
         } catch {
           if (final && !signal.aborted) finalReportFailed = true;
         }
@@ -83,7 +128,20 @@ export function startDesktopSync(input: {
         reason,
         scan: async (scope, range) => {
           const scan = await bridge.scan(scope, range);
-          incomplete = scan.status === 'unavailable';
+          signal.throwIfAborted();
+          pendingDisconnect = Boolean(scan.pendingDisconnect);
+          unavailable = scan.status === 'unavailable';
+          incomplete = unavailable || Boolean(scan.issues?.length);
+          if (!ordered && scan.status !== 'disabled' && scan.status !== 'paused') {
+            try {
+              await transition('enabled', signal);
+              ordered = enabled;
+            } catch {
+              // Transport issues should not discard durable local checkpoints.
+              finalReportFailed = true;
+            }
+            signal.throwIfAborted();
+          }
           return scan;
         },
         acknowledge: async (scope, completed, progress, options) => {
@@ -100,6 +158,7 @@ export function startDesktopSync(input: {
           // progress updates to avoid a read + two writes per conversation.
           if (!final && progress.processed > 1 && progress.processed % 10 !== 0) return response;
           await report({
+            issues: progress.issues,
             syncState: final ? (incomplete ? 'partial' : 'complete') : 'processing',
             checked: progress.checked,
             changed: progress.changed,
@@ -119,9 +178,10 @@ export function startDesktopSync(input: {
       signal.throwIfAborted();
       if (result.status === 'disabled' || result.status === 'paused') {
         syncState.value = result.status;
+        if (result.status === 'paused' || pendingDisconnect) await notifyControl(ticket, result.status);
         return;
       }
-      if (incomplete && !checkpointed) {
+      if (unavailable && !checkpointed) {
         syncState.value = 'unavailable';
         await report({ syncState: 'unavailable' }, true);
         return;
@@ -149,6 +209,8 @@ export function startDesktopSync(input: {
   };
   const onPause = () => {
     paused = true;
+    enabled = false;
+    transitionId++;
     pendingReason = null;
     controller?.abort();
   };
@@ -163,6 +225,7 @@ export function startDesktopSync(input: {
     unsubscribe = bridge.onSyncRequested(id, (reason) => void run(reason));
     target.addEventListener('chatgpt-activity:check-now', onManual);
     target.addEventListener('chatgpt-activity:pause', onPause);
+    control = notifyControl;
     syncTicket.value = id;
     void run('startup');
   }).catch(() => {
@@ -177,6 +240,7 @@ export function startDesktopSync(input: {
     target.removeEventListener('chatgpt-activity:pause', onPause);
     if (syncTicket.value === ticket) {
       controlReportPending.value = false;
+      if (control === notifyControl) control = undefined;
       syncTicket.value = null;
       syncState.value = undefined;
       syncProgress.value = undefined;

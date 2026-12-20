@@ -42,7 +42,7 @@ export async function generateDailyDigest(user: AuthenticatedUser, rawDate: stri
       user: `SOURCE_DATA\n${JSON.stringify(fallback)}`, jsonResponse: true, maxTokens: 500,
     });
     const model = JSON.parse(extractJsonObject(result.text) ?? result.text);
-    const content = schema.parse({ ...fallback, ...model, dateKey, evidenceFactIds: fallback.evidenceFactIds });
+    const content = schema.parse({ ...fallback, ...model, dateKey, outputs: fallback.outputs, evidenceFactIds: fallback.evidenceFactIds });
     return { content, provider: result.provider, model: result.model };
   };
   const result = await generate().catch(() => null);

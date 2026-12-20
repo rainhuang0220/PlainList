@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { PoolConnection } from 'mysql2/promise';
 import { DEFAULT_HISTORICAL_START_DATE, normalizeWeekStart } from '@plainlist/shared';
+import { invalidateProfileCorpus } from '../user-profile/corpus';
 import { invalidateReviewDates } from '../reviews/invalidateReviewDates';
 
 export async function replaceSourceDates(
@@ -18,6 +19,7 @@ export async function replaceSourceDates(
 }
 
 export async function invalidateDates(db: PoolConnection, userId: number, affected: string[], local: boolean) {
+  await invalidateProfileCorpus(db, userId);
   if (!affected.length) return;
   const weeks = [...new Set(affected.map(normalizeWeekStart))];
   const placeholders = affected.map(() => '?').join(',');

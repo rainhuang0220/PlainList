@@ -46,3 +46,10 @@ export function ensurePeriod(text: string): string {
   const value = String(text || '').replace(/[。；;]+$/u, '').trim();
   return value ? `${value}。` : '';
 }
+
+// Older desktop builds sometimes combined a planned status with a completed
+// sentence. The weaker assertion wins in both journals and activity digests.
+export function assertedSummary(summary: string, status?: string) {
+  if (status !== 'planned' || /^计划/.test(summary)) return summary;
+  return '计划' + summary.replace(/^(已(?:经)?)?([^，。]{1,6})了/, '$2');
+}

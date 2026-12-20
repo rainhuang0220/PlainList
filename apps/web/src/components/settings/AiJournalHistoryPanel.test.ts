@@ -19,7 +19,7 @@ describe('AiJournalHistoryPanel reader', () => {
     expect(source).not.toContain('previewText');
     expect(source).not.toContain('journal-meta');
     expect(source).toContain('presentAiJournalEmpty');
-    expect(source).toContain('renderSafeMarkdown');
+    expect(source).toContain('<MarkdownReader');
   });
 
   it('resets the right reader to the top when the selected week changes', () => {

@@ -32,8 +32,7 @@
     </div>
 
     <article v-if="portrait" class="profile-portrait">
-      <!-- eslint-disable-next-line vue/no-v-html -->
-      <div class="profile-prose" v-html="portraitHtml" />
+      <MarkdownReader class="profile-prose" :text="portrait.effectiveSummary || portrait.generatedSummary || ''" />
     </article>
 
     <div v-if="supportingTraits.length" class="profile-list">
@@ -129,8 +128,8 @@
 
 <script setup lang="ts">
 import type { UserProfileEvidenceRecord, UserProfileTraitRecord } from '@plainlist/shared';
-import { computed, onMounted, reactive, ref } from 'vue';
-import { renderSafeMarkdown } from '@/features/chatgpt-activity/safeMarkdown';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import MarkdownReader from '@/features/chatgpt-activity/MarkdownReader.vue';
 import { useUserProfileStore } from '@/features/user-profile/model/useUserProfileStore';
 import { useI18nStore } from '@/shared/i18n/useI18nStore';
 
@@ -143,7 +142,6 @@ const evidenceLoading = ref(false);
 const message = ref('');
 const portrait = computed(() => profile.traits.find((trait) => trait.traitKey === 'user_portrait') ?? null);
 const supportingTraits = computed(() => profile.traits.filter((trait) => trait.traitKey !== 'user_portrait'));
-const portraitHtml = computed(() => renderSafeMarkdown(portrait.value?.effectiveSummary || portrait.value?.generatedSummary || ''));
 
 function t(key: string, fallback: string, params?: Record<string, string | number>) {
   return i18n.t(key, fallback, params);
@@ -225,8 +223,31 @@ function visibleEvidence(trait: UserProfileTraitRecord) {
   return fullEvidence[trait.id] ?? trait.evidence ?? [];
 }
 
-onMounted(() => {
+watch(() => profile.traits, traits => {
+  if (traits.length) return;
+  evidenceRevision++;
+  for (const key of Object.keys(fullEvidence)) delete fullEvidence[Number(key)];
+  openTraitId.value = null;
+  evidenceLoading.value = false;
+}, { flush: 'sync' });
+
+function refreshProfile() {
+  profile.invalidateSuggestions();
   void profile.fetch().catch(() => {});
+}
+function onVisible() {
+  if (document.visibilityState === 'visible') refreshProfile();
+}
+onMounted(() => {
+  refreshProfile();
+  window.addEventListener('chatgpt-activity:synced', refreshProfile);
+  window.addEventListener('plainlist:resume', refreshProfile);
+  document.addEventListener('visibilitychange', onVisible);
+});
+onUnmounted(() => {
+  window.removeEventListener('chatgpt-activity:synced', refreshProfile);
+  window.removeEventListener('plainlist:resume', refreshProfile);
+  document.removeEventListener('visibilitychange', onVisible);
 });
 </script>
 

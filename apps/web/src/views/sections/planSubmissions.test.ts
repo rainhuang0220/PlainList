@@ -30,6 +30,8 @@ type Section = {
   newType: { value: string };
   newTime: { value: string };
   editTime: { value: string };
+  editType: { value: string };
+  typeLocked: { value: boolean };
   editError: { value: string };
   editingId: { value: number | null };
   moveToTrash(plan: typeof task): Promise<void>;
@@ -47,13 +49,15 @@ function setup(component: unknown): Section {
   return scope.run(() => target.setup({}, { expose() {} }))!;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.resetAllMocks();
   scope = effectScope();
   vi.stubGlobal('window', { confirm });
   setActivePinia(createPinia());
   usePlansStore().plans = [task, { ...task, id: 2, name: '已完成的任务' }];
-  useChecksStore().checks = { '2': { [day]: { done: true, actualMinutes: 60 } } };
+  api.get.mockResolvedValueOnce({ '2': { [day]: { done: true, actualMinutes: 60 } } });
+  await useChecksStore().fetchRange(day, day);
+  api.get.mockClear();
 });
 afterEach(() => { scope.stop(); vi.unstubAllGlobals(); });
 
@@ -147,6 +151,21 @@ describe('plan confirmation dialogs', () => {
 });
 
 describe('manual plans and checks', () => {
+  it('protects history reported by the server and check-ins made after the last plans read', async () => {
+    const form = setup(PlansSection);
+    usePlansStore().plans[0].checkedDays = 3;
+    for (const plan of usePlansStore().plans) {
+      form.startEdit(plan as typeof task);
+      expect(form.typeLocked.value).toBe(true);
+      form.editType.value = 'habit';
+      await form.saveEdit();
+      expect(form.editingId.value).toBe(plan.id);
+      expect(form.editError.value).toContain('历史统计');
+    }
+    expect(api.patch).not.toHaveBeenCalled();
+    expect(useChecksStore().getActualMinutes(2, day)).toBe(60);
+  });
+
   it('keeps a duration visible and validates both preset prefixes and long values', async () => {
     const { default: Duration } = await import('@/components/plans/DurationMinutesField.vue');
     const props = { modelValue: null as number | null };

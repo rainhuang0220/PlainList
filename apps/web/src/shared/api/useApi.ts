@@ -52,6 +52,7 @@ function timeoutForPath(path: string): number {
     path.startsWith('/ai-intake')
     || path.startsWith('/user-profile/analyze')
     || path.startsWith('/reviews/weekly-summary')
+    || path.startsWith('/chatgpt-activity/reconcile')
   ) {
     return LONG_TIMEOUT_MS;
   }

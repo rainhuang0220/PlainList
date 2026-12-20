@@ -8,12 +8,13 @@
     </div>
     <div v-if="!compact" class="tracker-task-date-hint">{{ t('tracker.task_date_hint', '点击表头日期查看其他天的任务') }}</div>
 
+    <CheckRangeNotice :status="monthStatus" @retry="loadMonth" />
     <p v-if="checkError" role="alert">{{ checkError }}</p>
     <div v-if="!plans.plans.length" class="empty-state">
       <div class="empty-state-text">{{ t('tracker.empty', 'Add plans in the Day section to start tracking') }}</div>
     </div>
 
-    <template v-else>
+    <template v-else-if="monthStatus.hasData">
       <div v-if="!compact" class="tracker-table-wrap tracker-desktop">
         <table class="tracker-table">
           <thead>
@@ -89,6 +90,7 @@
                     <button
                       v-else
                       type="button"
+                      :disabled="!monthStatus.writable"
                       :aria-pressed="isCellChecked(plan, cell)"
                       :aria-label="plan.name + ' ' + dateKey(cell.year, cell.month, cell.day)"
                       class="chk-box"
@@ -121,7 +123,8 @@
           <strong>{{ formatTaskDateLabel(selectedTaskDateKey) }}</strong>
           <span>{{ selectedTaskDateKey > tKey ? t('calendar.upcoming', '即将到来') : t('tracker.done_col', '完成') }}</span>
         </div>
-        <section v-for="group in dayGroups" :key="group.label" class="tracker-day-group">
+        <div v-for="group in dayGroups" :key="group.label" class="tracker-day-group"
+             role="group" :aria-label="group.label">
           <h3>{{ group.label }}</h3>
           <p v-if="!group.items.length">{{ group.emptyLabel }}</p>
           <div v-for="plan in group.items" :key="plan.rowKey" class="tracker-day-row">
@@ -133,11 +136,11 @@
               class="tracker-day-check" type="button"
               :aria-label="plan.name + ' ' + selectedTaskDateKey"
               :aria-pressed="isCellChecked(plan, selectedCell)"
-              :disabled="isFuture(selectedCell)"
+              :disabled="isFuture(selectedCell) || !monthStatus.writable"
               @click="toggleCell(plan, selectedCell)"
             ><span aria-hidden="true" class="chk-box" :class="{ 'chk-done': isCellChecked(plan, selectedCell), 'chk-future': isFuture(selectedCell) }"></span></button>
           </div>
-        </section>
+        </div>
       </div>
 
       <div class="tracker-summary">
@@ -167,6 +170,7 @@ import { useTodayKey } from '@/shared/clock/useTodayKey'
 import DurationHoursPanel from '@/components/stats/DurationHoursPanel.vue'
 import { monthScopeKey } from '@/features/duration-stats/scopeKeys'
 import { usePlansStore } from '@/features/plans/model/usePlansStore'
+import CheckRangeNotice from '@/features/checks/CheckRangeNotice.vue'
 import { useChecksStore } from '@/features/checks/model/useChecksStore'
 import { useI18nStore } from '@/shared/i18n/useI18nStore'
 
@@ -187,6 +191,7 @@ const selectedTaskDateKey = ref(tKey.value)
 const durationRange = computed(() => getMonthRange(trackerYear.value, trackerMonth.value))
 const durationFrom = computed(() => durationRange.value.from)
 const durationTo = computed(() => durationRange.value.to < tKey.value ? durationRange.value.to : tKey.value)
+const monthStatus = computed(() => checks.rangeStatus(durationFrom.value, durationTo.value))
 const durationScopeKey = computed(() => monthScopeKey(trackerYear.value, trackerMonth.value))
 
 const MONTHS_DEFAULT = ['January','February','March','April','May','June','July','August','September','October','November','December']
@@ -304,7 +309,7 @@ function isCellChecked(row, cell) {
 
 async function toggleCell(row, cell) {
   const planId = cellPlanId(row, cell)
-  if (planId == null || isFuture(cell)) return
+  if (planId == null || isFuture(cell) || !monthStatus.value.writable) return
   const key = dateKey(cell.year, cell.month, cell.day)
   checkError.value = ''
   try {
@@ -320,6 +325,7 @@ function weekHasToday(wk) {
 }
 
 function planPct(row) {
+  if (!monthStatus.value.hasData) return '—'
   const pct = planPercents.value.get(row.id)
   return pct == null ? '—' : pct + '%'
 }
@@ -345,6 +351,7 @@ function centerDate() {
 watch([picker, selectedTaskDateKey], centerDate, { flush: 'post' })
 
 const summary = computed(() => {
+  if (!monthStatus.value.hasData) return []
   const { done: doneChecks, total: totalChecks, perfectDays, scores } = monthProgress.value
   const best = scores.reduce((best, row) => !best || row.pct > best.pct ? row : best, null)
   const bestPlan = best?.plan
@@ -446,9 +453,9 @@ onMounted(loadMonth)
 .tracker-day-summary, .tracker-day-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .tracker-day-summary { font-size: 13px; padding: 10px 6px 0 0; }
 .tracker-day-group h3, .tracker-day-group p { font-size: 13px; color: var(--mid); margin: 12px 0 6px; }
-.tracker-day-group { padding-bottom: 4px; }
+.tracker-day-group { padding-bottom: 4px; overflow-wrap: anywhere; }
 .tracker-day-row { border-bottom: 1px solid var(--faint); padding: 6px 0; }
-.tracker-day-name { font-size: 15px; overflow-wrap: anywhere; }
+.tracker-day-name { min-width: 0; font-size: 15px; overflow-wrap: anywhere; }
 .tracker-day-name small { display: block; color: var(--mid); font-size: 12px; margin-top: 4px; }
 .tracker-day-check { min-height: 48px; flex: 0 0 48px; }
 .tracker-day-check:disabled { cursor: default; }

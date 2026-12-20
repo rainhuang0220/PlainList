@@ -9,6 +9,7 @@
       <button
         class="week-view-switch-btn"
         :class="{ active: weekView === 'ai' }"
+        :aria-pressed="weekView === 'ai'"
         type="button"
         @click="weekView = 'ai'"
       >
@@ -17,6 +18,7 @@
       <button
         class="week-view-switch-btn"
         :class="{ active: weekView === 'data' }"
+        :aria-pressed="weekView === 'data'"
         type="button"
         @click="weekView = 'data'"
       >
@@ -35,6 +37,10 @@
           {{ t('week.refresh', '重新读取') }}
         </button>
       </div>
+      <div v-if="insightFailed" class="week-ai-banner" role="alert">
+        {{ t('week.insight.failed', '本周活动分析读取失败。') }}
+        <button type="button" @click="loadWeeklyInsight">{{ t('common.retry', '重试') }}</button>
+      </div>
       <WeeklyReviewPanel
         v-if="weeklyResult && (weeklyResult.page || weeklyResult.content || weeklyResult.notice === 'no_data' || weeklyResult.status === 'no_data')"
         :result="weeklyResult"
@@ -42,8 +48,16 @@
       />
     </div>
 
-    <div v-show="weekView === 'data'" class="week-data-panel">
-      <div class="week-days-row">
+    <CheckRangeNotice v-if="weekView === 'data'" :status="weekStatus" @retry="loadWeekChecks" />
+    <div v-if="weekStatus.hasData" v-show="weekView === 'data'" class="week-data-panel">
+      <p v-if="daysOverflow" id="week-days-hint" class="week-days-hint">
+        {{ t('week.days_scroll', 'Swipe sideways to see all seven days') }}
+      </p>
+      <div
+        ref="daysRow" class="week-days-row" role="region"
+        :aria-label="rangeLabel" :tabindex="daysOverflow ? 0 : undefined"
+        :aria-describedby="daysOverflow ? 'week-days-hint' : undefined"
+      >
         <div
           v-for="(day, index) in weekDays"
           :key="index"
@@ -71,6 +85,8 @@
           v-for="tab in chartTabs"
           :key="tab.key"
           class="week-chart-switch-btn"
+          type="button"
+          :aria-pressed="activeChart === tab.key"
           :class="{ active: activeChart === tab.key }"
           @click="activeChart = tab.key"
         >
@@ -93,21 +109,21 @@
         </div>
       </div>
 
-      <div class="week-insight">
+      <div class="week-insight" :class="{ 'no-best-day': !bestDay }">
         <div class="insight-item">
-          <div class="insight-val">{{ avg }}%</div>
+          <div class="insight-val">{{ avg === null ? '—' : avg + '%' }}</div>
           <div class="insight-label">{{ t('week.insight.avg', 'Avg Completion') }}</div>
           <div class="insight-delta up">{{ t('week.this_week', 'this week') }}</div>
         </div>
         <div class="insight-item">
           <div class="insight-val">{{ activeDays }}</div>
           <div class="insight-label">{{ t('week.insight.active', 'Active Days') }}</div>
-          <div class="insight-delta">{{ t('week.tracked', '{count}/7 tracked', { count: activeDays }) }}</div>
+          <div class="insight-delta">{{ t('week.planned_days', '{count} days with plans so far', { count: plannedDays }) }}</div>
         </div>
-        <div class="insight-item">
-          <div class="insight-val">{{ bestDay || '—' }}</div>
+        <div v-if="bestDay" class="insight-item">
+          <div class="insight-val">{{ bestDay }}</div>
           <div class="insight-label">{{ t('week.insight.best_day', 'Best Day') }}</div>
-          <div class="insight-delta up">{{ t('week.peak', 'peak: {value}%', { value: maxPct }) }}</div>
+          <div class="insight-delta up">{{ t('week.peak', 'Peak {value}%', { value: maxPct }) }}</div>
         </div>
         <div class="insight-item">
           <div class="insight-val">{{ weakSlot.label }}</div>
@@ -136,6 +152,7 @@
 
       <DurationHoursPanel
         scope="week"
+        :active="weekView === 'data'"
         :scope-key="durationScopeKey"
         :from="durationFrom"
         :to="durationTo"
@@ -146,7 +163,7 @@
 
 <script setup>
 import { reportLoadError } from '@/shared/api/backgroundLoad'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch, watchPostEffect } from 'vue'
 import * as echarts from '@/shared/charts/dashboard'
 import DurationHoursPanel from '@/components/stats/DurationHoursPanel.vue'
 import WeeklyReviewPanel from '@/components/reviews/WeeklyReviewPanel.vue'
@@ -154,6 +171,7 @@ import { completionPctForDate, getWeekStart, parseDateKey, periodProgress, progr
 import { useTodayKey } from '@/shared/clock/useTodayKey'
 import { isoWeekScopeKey, weekDateRange } from '@/features/duration-stats/scopeKeys'
 import { usePlansStore } from '@/features/plans/model/usePlansStore'
+import CheckRangeNotice from '@/features/checks/CheckRangeNotice.vue'
 import { useChecksStore } from '@/features/checks/model/useChecksStore'
 import { useReviewsStore } from '@/features/reviews/model/useReviewsStore'
 import { presentWeeklyReview } from '@/features/reviews/model/weeklyReviewPresentation'
@@ -171,6 +189,7 @@ const aiStatus = ref('loading')
 const aiError = ref('')
 const weeklyResult = ref(null)
 const weeklyInsight = ref(null)
+const insightFailed = ref(false)
 const api = useApi()
 function t(key, fallback, params) { return i18n.t(key, fallback, params) }
 
@@ -178,10 +197,8 @@ const radarEl = ref(null)
 const barEl = ref(null)
 const lineEl = ref(null)
 const activeChart = ref('bar')
-
-let chartRadar = null
-let chartBar = null
-let chartLine = null
+const daysRow = ref(null)
+const daysOverflow = ref(false)
 
 const DAYS_S_DEFAULT = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat']
 const MONTHS_S_DEFAULT = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
@@ -198,6 +215,8 @@ const durationRange = computed(() => weekDateRange(today.value))
 const durationFrom = computed(() => durationRange.value.from)
 const durationTo = todayKey
 const durationScopeKey = computed(() => isoWeekScopeKey(today.value))
+const checksFrom = computed(() => toDateKey(rangeDates(35)[0]))
+const weekStatus = computed(() => checksStore.rangeStatus(checksFrom.value, todayKey.value))
 const weekNumber = computed(() => durationScopeKey.value.slice(-2))
 
 const rangeLabel = computed(() => {
@@ -244,14 +263,19 @@ const weekDays = computed(() => Array.from({ length: 7 }, (_, index) => {
 
 const pcts = computed(() => weekDays.value.map((day) => day.pct))
 const dayLabels = computed(() => weekDays.value.map((day) => day.label))
-const validPcts = computed(() => pcts.value.filter((value) => value !== null))
-const avg = computed(() => progressPct(weekScores.value) ?? 0)
-const activeDays = computed(() => validPcts.value.length)
-const maxPct = computed(() => validPcts.value.length ? Math.max(...validPcts.value) : 0)
+const avg = computed(() => progressPct(weekScores.value))
+const plannedDays = computed(() => weekDays.value.filter(day => day.total > 0).length)
+const completedDays = computed(() => weekDays.value.filter(day => day.done > 0))
+const activeDays = computed(() => completedDays.value.length)
+const maxPct = computed(() => Math.max(0, ...completedDays.value.map(day => day.pct)))
 const bestDay = computed(() => {
-  if (!validPcts.value.length) return '—'
-  const index = pcts.value.indexOf(maxPct.value)
-  return index >= 0 ? dayLabels.value[index] : '—'
+  if (!activeDays.value) return ''
+  // Rank the exact completion rates before rounding them for display.
+  const best = Math.max(...completedDays.value.map(day => day.done / day.total))
+  const tied = completedDays.value.filter(day => day.done / day.total === best)
+  if (tied.length === 7) return t('week.all_days', 'All seven days')
+  const names = i18n.L('DAYS', DAYS_S_DEFAULT)
+  return tied.map(day => names[day.date.getDay()]).join(i18n.locale === 'zh-CN' ? '、' : ', ')
 })
 
 
@@ -478,64 +502,48 @@ function buildLineOption() {
   }
 }
 
-function initCharts() {
-  if (radarEl.value && !chartRadar) {
-    chartRadar = echarts.init(radarEl.value, null, { renderer: 'svg' })
+const charts = [
+  { element: radarEl, option: buildRadarOption },
+  { element: barEl, option: buildBarOption },
+  { element: lineEl, option: buildLineOption },
+]
+
+function disposeCharts() {
+  for (const chart of charts) {
+    chart.instance?.dispose()
+    chart.instance = null
   }
-  if (barEl.value && !chartBar) {
-    chartBar = echarts.init(barEl.value, null, { renderer: 'svg' })
-  }
-  if (lineEl.value && !chartLine) {
-    chartLine = echarts.init(lineEl.value, null, { renderer: 'svg' })
-  }
-  chartRadar?.setOption(buildRadarOption())
-  chartBar?.setOption(buildBarOption())
-  chartLine?.setOption(buildLineOption())
 }
 
-function resizeCharts() {
-  chartRadar?.resize()
-  chartBar?.resize()
-  chartLine?.resize()
-}
-
-watch([pcts, habitScores, momentumSeries], () => {
-  chartRadar?.setOption(buildRadarOption(), true)
-  chartBar?.setOption(buildBarOption(), true)
-  chartLine?.setOption(buildLineOption(), true)
-}, { deep: true })
-
-watch(() => ({ ...pluginsStore.themeVars }), () => {
-  chartRadar?.setOption(buildRadarOption(), true)
-  chartBar?.setOption(buildBarOption(), true)
-  chartLine?.setOption(buildLineOption(), true)
-}, { deep: true })
-
-watch(activeChart, () => {
-  nextTick(() => {
-    resizeCharts()
-    chartRadar?.setOption(buildRadarOption(), true)
-    chartBar?.setOption(buildBarOption(), true)
-    chartLine?.setOption(buildLineOption(), true)
-  })
+const layoutVersion = ref(0)
+function refreshLayout() { layoutVersion.value++ }
+watch(daysRow, (row, _, cleanup) => {
+  if (!row || typeof ResizeObserver === 'undefined') return
+  const observer = new ResizeObserver(refreshLayout)
+  observer.observe(row)
+  cleanup(() => observer.disconnect())
 })
 
-watch(weekView, (value) => {
-  if (value !== 'data') return
-  nextTick(() => {
-    initCharts()
-    resizeCharts()
-    chartRadar?.setOption(buildRadarOption(), true)
-    chartBar?.setOption(buildBarOption(), true)
-    chartLine?.setOption(buildLineOption(), true)
-  })
-}, { flush: 'post' })
-
-function onThemeChanged() {
-  chartRadar?.setOption(buildRadarOption(), true)
-  chartBar?.setOption(buildBarOption(), true)
-  chartLine?.setOption(buildLineOption(), true)
-}
+// Wait for v-show and the mobile chart switch to settle. Hidden charts do
+// not read any series data or initialize SVGs in zero-width containers.
+watchPostEffect(() => {
+  if (!weekStatus.value.hasData) return disposeCharts()
+  if (weekView.value !== 'data') return
+  void activeChart.value
+  void layoutVersion.value
+  const row = daysRow.value
+  daysOverflow.value = Boolean(row && row.scrollWidth > row.clientWidth)
+  for (const chart of charts) {
+    const el = chart.element.value
+    if (!el?.clientWidth || !el.clientHeight) continue
+    if (!chart.instance) {
+      chart.instance = echarts.init(el, null, { renderer: 'svg' })
+    } else if (chart.instance.getWidth() !== el.clientWidth || chart.instance.getHeight() !== el.clientHeight) {
+      chart.instance.resize()
+    }
+    chart.instance.setOption(chart.option(), true)
+  }
+})
 
 const lastUpdated = computed(() => {
   const result = weeklyResult.value
@@ -568,11 +576,15 @@ async function loadAiSummary() {
 
 async function loadWeeklyInsight() {
   const version = ++insightRequest
+  insightFailed.value = false
   try {
     const result = await api.get(`/activity/weekly?weekStart=${durationFrom.value}`)
     if (version === insightRequest) weeklyInsight.value = result?.content ?? null
   } catch {
-    // Optional insights should never block the independent summary.
+    if (version === insightRequest) {
+      insightFailed.value = true
+      weeklyInsight.value = null
+    }
   }
 }
 
@@ -581,9 +593,12 @@ function refreshWeekly() {
   void loadWeeklyInsight()
 }
 
+function loadWeekChecks() {
+  return checksStore.fetchRange(checksFrom.value, todayKey.value).catch(reportLoadError)
+}
+
 function loadWeek() {
-  const start = rangeDates(35)[0]
-  void checksStore.fetchRange(toDateKey(start), todayKey.value).catch(reportLoadError)
+  void loadWeekChecks()
   refreshWeekly()
 }
 
@@ -594,8 +609,8 @@ watch(todayKey, () => {
 })
 
 onMounted(() => {
-  document.addEventListener('theme:changed', onThemeChanged)
-  window.addEventListener('resize', resizeCharts)
+  document.addEventListener('theme:changed', refreshLayout)
+  window.addEventListener('resize', refreshLayout)
   window.addEventListener('chatgpt-activity:synced', refreshWeekly)
   loadWeek()
 })
@@ -604,11 +619,9 @@ onBeforeUnmount(() => {
   summaryRequest++
   insightRequest++
   window.removeEventListener('chatgpt-activity:synced', refreshWeekly)
-  document.removeEventListener('theme:changed', onThemeChanged)
-  window.removeEventListener('resize', resizeCharts)
-  chartRadar?.dispose()
-  chartBar?.dispose()
-  chartLine?.dispose()
+  document.removeEventListener('theme:changed', refreshLayout)
+  window.removeEventListener('resize', refreshLayout)
+  disposeCharts()
 })
 </script>
 
@@ -629,6 +642,7 @@ onBeforeUnmount(() => {
 
 .week-view-switch {
   display: flex;
+  flex-wrap: wrap;
   gap: .55rem;
   margin-bottom: 1rem;
 }
@@ -702,13 +716,20 @@ onBeforeUnmount(() => {
   padding-left: 1.1rem;
 }
 
+.week-data-panel, .chart-card, .insight-item { min-width: 0; }
+.week-days-hint { font-size: .8rem; color: var(--mid); margin: 0 0 .4rem; }
 .week-days-row {
   display: grid;
-  grid-template-columns: repeat(7, 1fr);
+  grid-template-columns: repeat(7, minmax(4rem, 1fr));
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scroll-snap-type: x proximity;
   gap: .6rem;
   margin-bottom: 1.5rem;
 }
 .week-day-card {
+  scroll-snap-align: start;
+  overflow-wrap: anywhere;
   border: 1px solid var(--faint);
   border-radius: 8px;
   padding: .6rem .4rem;
@@ -806,7 +827,7 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   padding: .8rem 1rem;
 }
-.insight-val   { font-size: 1.4rem; font-weight: 700; }
+.insight-val   { font-size: 1.4rem; font-weight: 700; overflow-wrap: anywhere; }
 .insight-label { font-size: .7rem; color: var(--muted); margin: .2rem 0; }
 .insight-delta { font-size: .65rem; color: var(--muted); }
 .insight-delta.up { color: var(--mid); }
@@ -850,6 +871,10 @@ onBeforeUnmount(() => {
   line-height: 1.45;
 }
 
+@media (min-width: 769px) {
+  .week-insight.no-best-day { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
 @media (max-width: 900px) {
   .charts-row {
     grid-template-columns: 1fr;
@@ -858,6 +883,15 @@ onBeforeUnmount(() => {
   .week-diagnostics {
     grid-template-columns: 1fr;
   }
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  .week-view-switch-btn, .week-chart-switch-btn, .week-ai-banner button {
+    min-width: 44px;
+    min-height: 44px;
+    font-size: .8rem;
+  }
+  .wdc-label, .wdc-tasks { font-size: .75rem; }
 }
 
 @media (max-width: 768px) {

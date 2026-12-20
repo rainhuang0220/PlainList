@@ -4,7 +4,7 @@
       <div class="day-primary-head">
         <div class="day-primary-copy">
           <h2 class="day-primary-title">{{ t('plan.day.title', 'Today') }}</h2>
-          <div v-if="todayPlans.length" class="day-primary-subtitle" role="status">
+          <div v-if="todayPlans.length && todayStatus.hasData" class="day-primary-subtitle" role="status">
             {{ t('plan.day.subtitle.active', '{done} done · {remaining} left', { done: doneCount, remaining: remainCount }) }}
           </div>
         </div>
@@ -18,8 +18,9 @@
       </div>
       <div id="today-add-target"></div>
 
+      <CheckRangeNotice :status="todayStatus" @retry="retryToday" />
       <DayScheduleAxis
-        v-if="todayPlans.length"
+        v-if="todayPlans.length && todayStatus.hasData"
         :date-key="currentDate"
         :plans="todayPlans"
         :done-map="todayDoneMap"
@@ -48,8 +49,8 @@
                     @keydown.escape="cancelEdit"
                   />
                   <div class="apf-type">
-                    <button class="apf-type-btn" :class="{ active: editType === 'habit' }" @click="editType = 'habit'">{{ t('plan.add_habit', 'Habit') }}</button>
-                    <button class="apf-type-btn" :class="{ active: editType === 'todo' }" @click="editType = 'todo'">{{ t('plan.add_task', 'Task') }}</button>
+                    <button class="apf-type-btn" :disabled="typeLocked && plan.type !== 'habit'" :class="{ active: editType === 'habit' }" @click="editType = 'habit'">{{ t('plan.add_habit', 'Habit') }}</button>
+                    <button class="apf-type-btn" :disabled="typeLocked && plan.type !== 'todo'" :class="{ active: editType === 'todo' }" @click="editType = 'todo'">{{ t('plan.add_task', 'Task') }}</button>
                   </div>
                   <input class="apf-input apf-time" v-model="editTime" placeholder="09:00" maxlength="5" />
                 </div>
@@ -60,6 +61,7 @@
                   rows="2"
                 ></textarea>
                 <DurationMinutesField v-model="editDurationMinutes" />
+                <small v-if="typeLocked" role="status">{{ typeLockMessage }}</small>
                 <p v-if="editError" class="apf-error" role="alert">{{ editError }}</p>
                 <div class="apf-actions">
                   <button class="apf-cancel" :disabled="editingBusy" @click="cancelEdit">{{ t('plan.add_cancel', 'Cancel') }}</button>
@@ -76,8 +78,8 @@
                 <button
                   class="plan-check-btn"
                   :aria-label="t('plan.check', '打卡') + ' ' + plan.name"
-                  :aria-pressed="todayDoneMap[plan.id]"
-                  :disabled="busy"
+                  :aria-pressed="todayStatus.hasData ? todayDoneMap[plan.id] : undefined"
+                  :disabled="busy || !todayStatus.writable"
                   @click="toggleCheck(plan)"
                 >
                   <span class="plan-check" :class="{ done: todayDoneMap[plan.id] }"></span>
@@ -106,7 +108,7 @@
                   <button class="plan-trash" :disabled="busy" @click="moveToTrash(plan)">移入回收站</button>
                 </div>
                 <p v-if="checkErrors[plan.id]" role="alert" class="apf-error">
-                  {{ checkErrors[plan.id] }} <button @click="toggleCheck(plan, true)">重试</button>
+                  {{ checkErrors[plan.id] }} <button :disabled="!todayStatus.writable" @click="toggleCheck(plan, true)">重试</button>
                 </p>
               </div>
             </template>
@@ -197,7 +199,7 @@
         </div>
       </div>
 
-      <div v-if="secondaryView === 'overview'" class="day-secondary-pane day-secondary-pane-overview">
+      <div v-if="secondaryView === 'overview' && todayStatus.hasData" class="day-secondary-pane day-secondary-pane-overview">
         <template v-if="todayPlans.length">
           <label class="overview-progress">
             <progress :value="doneCount" :max="todayPlans.length" :aria-label="t('plan.day.pulse', 'Today complete')" />
@@ -220,10 +222,13 @@
 </template>
 
 <script setup>
+import { businessNow } from '@/shared/clock/businessTime';
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { createPlanSchema, isPlanVisibleOnDate, normalizePlanName, sortPlansByTime, toDateKey } from '@plainlist/shared'
 import { usePlanActions } from '@/features/plans/model/usePlanActions'
 import { usePlansStore } from '@/features/plans/model/usePlansStore'
+import { reportLoadError } from '@/shared/api/backgroundLoad'
+import CheckRangeNotice from '@/features/checks/CheckRangeNotice.vue'
 import { useChecksStore } from '@/features/checks/model/useChecksStore'
 import DailyReviewEditor from '@/components/reviews/DailyReviewEditor.vue'
 import { getAppDayClock } from '@/shared/clock/localDayClock'
@@ -239,7 +244,11 @@ function t(key, fallback, params) { return i18n.t(key, fallback, params) }
 
 const secondaryView = ref('overview')
 
-const currentDate = ref(toDateKey(new Date()))
+const currentDate = ref(toDateKey(businessNow()))
+const todayStatus = computed(() => checks.rangeStatus(currentDate.value, currentDate.value))
+function retryToday() {
+  void checks.fetchRange(currentDate.value, currentDate.value).catch(reportLoadError)
+}
 
 function todayKey() {
   return currentDate.value
@@ -362,7 +371,7 @@ async function submitPlan() {
       name,
       newType.value,
       time,
-      newType.value === 'todo' ? toDateKey(new Date()) : undefined,
+      newType.value === 'todo' ? toDateKey(businessNow()) : undefined,
       newDesc.value.trim() || undefined,
       newDurationMinutes.value,
     )
@@ -392,6 +401,13 @@ const editDesc = ref('')
 const editDurationMinutes = ref(null)
 const editError = ref('')
 const editingBusy = ref(false)
+const editedPlan = computed(() => plans.plans.find(plan => plan.id === editingId.value))
+const typeLocked = computed(() => {
+  const plan = editedPlan.value
+  return !!plan && (plan.checkedDays > 0 || Object.values(checks.checks[plan.id] ?? {})
+    .some(cell => cell.done || cell.actualMinutes != null))
+})
+const typeLockMessage = computed(() => t('plan.type_locked', '已有打卡或时长记录。更改类型会影响历史统计，请保留原计划并另建一项。'))
 
 function startEdit(plan) {
   if (editingBusy.value) return
@@ -411,6 +427,10 @@ function cancelEdit() {
 
 async function saveEdit() {
   if (editingBusy.value) return
+  if (typeLocked.value && editType.value !== editedPlan.value.type) {
+    editError.value = typeLockMessage.value
+    return
+  }
   const name = editName.value.trim()
   const time = editTime.value.trim()
   editError.value = validatePlan(name, editType.value, time, editDesc.value, editDurationMinutes.value)
@@ -453,6 +473,7 @@ onUnmounted(() => unsubClock())
 
 <style scoped>
 .day-primary, .day-secondary { min-width: 0; }
+.plan-edit-form .apf-type-btn:disabled { cursor: default; opacity: .5; }
 .day-primary-head { flex-flow: row wrap; align-items: center; gap: 8px; padding: 14px 18px; }
 .day-primary-subtitle { min-width: 0; }
 .day-primary-title { margin: 0; scroll-margin-top: var(--pl-header-height, 56px); }

@@ -1,9 +1,25 @@
 import type { CheckDayState, ChecksByPlan } from '@plainlist/shared';
 import { getMonthRange } from '@plainlist/shared';
 import { defineStore } from 'pinia';
-import { ref } from 'vue';
+import { ref, shallowRef, watch } from 'vue';
 import { useApi } from '@/shared/api/useApi';
+import { useAuthStore } from '@/features/auth/model/useAuthStore';
 import { usePlansStore } from '@/features/plans/model/usePlansStore';
+
+type DayRead = {
+  request: number;
+  success: number;
+  updatedAt: number | null;
+  loading: boolean;
+  failed: boolean;
+};
+
+export type CheckRangeStatus = {
+  state: 'unread' | 'loading' | 'ready' | 'stale' | 'failed';
+  updatedAt: number | null;
+  hasData: boolean;
+  writable: boolean;
+};
 
 type Change = { done: boolean; actualMinutes?: number | null };
 type CellQueue = {
@@ -17,19 +33,72 @@ export const useChecksStore = defineStore('checks', () => {
   const checks = ref<ChecksByPlan>({});
 
   const plans = usePlansStore();
+  const auth = useAuthStore();
   let version = 0;
   let generation = 0;
   const queues = new Map<string, CellQueue>();
   const lastWrite = new Map<string, number>();
-  // Remember completed ranges while earlier reads are pending, including
-  // empty replies. An older response must not reintroduce an absent check.
   const pendingReads = new Set<number>();
-  let completed: { from: string; to: string; version: number }[] = [];
+  // Overlapping week, month and year reads share coverage, including empty
+  // replies. Store only boundaries: reminder lookahead can span many years.
+  // ISO date-only strings parse as UTC, so day arithmetic never crosses DST.
+  type Boundary = { time: number; read: DayRead | undefined };
+  const reads = shallowRef<Boundary[]>([]);
+
+  function readAt(time: number) {
+    const list = reads.value;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].time <= time) return list[i].read;
+    }
+  }
+
+  function updateRange(from: string, to: string, apply: (read?: DayRead) => DayRead | undefined) {
+    const start = Date.parse(from);
+    const end = Date.parse(to) + 86_400_000;
+    const times = new Set(reads.value.map(boundary => boundary.time));
+    times.add(start);
+    times.add(end);
+    let previous: DayRead | undefined;
+    let index = 0;
+    const next: Boundary[] = [];
+    for (const time of [...times].sort((a, b) => a - b)) {
+      if (reads.value[index]?.time === time) previous = reads.value[index++].read;
+      const read = time >= start && time < end ? apply(previous) : previous;
+      if (next[next.length - 1]?.read !== read) next.push({ time, read });
+    }
+    reads.value = next;
+  }
+
+  function canWrite(day: string) {
+    const read = readAt(Date.parse(day));
+    return read?.updatedAt != null && !read.failed;
+  }
+
+  function rangeStatus(from: string, to: string): CheckRangeStatus {
+    const start = Date.parse(from);
+    const end = Date.parse(to);
+    const covered = reads.value.filter(({ time }) => time > start && time <= end).map(({ read }) => read);
+    if (start <= end) covered.unshift(readAt(start));
+    const loading = covered.some(read => read?.loading);
+    const failed = covered.some(read => read?.failed);
+    const hasData = covered.every(read => read?.updatedAt != null);
+    const updatedAt = hasData && covered.length ? Math.min(...covered.map(read => read!.updatedAt!)) : null;
+    return {
+      state: loading ? 'loading' : failed ? (hasData ? 'stale' : 'failed') : hasData ? 'ready' : 'unread',
+      updatedAt: hasData ? updatedAt : null,
+      hasData,
+      writable: hasData && !failed,
+    };
+  }
 
   async function fetchRange(from: string, to: string) {
     if (from > to) return;
     const owner = generation;
     const started = ++version;
+    updateRange(from, to, old => ({
+      request: started, success: old?.success ?? 0, updatedAt: old?.updatedAt ?? null,
+      loading: true, failed: old?.failed ?? false,
+    }));
     pendingReads.add(started);
     try {
       const rows = await get<ChecksByPlan>(`/checks?from=${from}&to=${to}`);
@@ -41,16 +110,29 @@ export const useChecksStore = defineStore('checks', () => {
           if (day < from || day > to) continue;
           const key = planId + '/' + day;
           if (queues.has(key) || (lastWrite.get(key) ?? 0) > started) continue;
-          if (completed.some(range => range.version > started && range.from <= day && day <= range.to)) continue;
+          if ((readAt(Date.parse(day))?.success ?? 0) > started) continue;
           if (incoming[day]) (checks.value[planId] ??= {})[day] = incoming[day];
           else delete previous[day];
         }
       }
-      completed.push({ from, to, version: started });
+      const fresh: DayRead = {
+        request: started, success: started, updatedAt: Date.now(), loading: false, failed: false,
+      };
+      updateRange(from, to, read => {
+        if (!read || read.success > started) return read;
+        if (read.request === started) return fresh;
+        // Older data can supply a missing baseline but cannot dismiss a
+        // newer failed or pending refresh.
+        return { ...read, success: started, updatedAt: fresh.updatedAt };
+      });
+    } catch (error) {
+      if (owner !== generation) return;
+      updateRange(from, to, read => read?.request === started
+        ? { ...read, loading: false, failed: true } : read);
+      throw error;
     } finally {
       pendingReads.delete(started);
       const oldest = Math.min(...pendingReads);
-      completed = completed.filter(range => range.version > oldest);
       for (const [key, revision] of lastWrite) if (revision < oldest) lastWrite.delete(key);
     }
   }
@@ -113,6 +195,7 @@ export const useChecksStore = defineStore('checks', () => {
   }
 
   function setCheck(planId: number, date: string, next: Change): Promise<void> {
+    if (!canWrite(date)) return Promise.reject(new Error('请先重新读取当天的打卡记录。'));
     const key = planId + '/' + date;
     const previous = checks.value[planId]?.[date];
     checks.value[planId] ??= {};
@@ -139,14 +222,18 @@ export const useChecksStore = defineStore('checks', () => {
   function clear() {
     generation++;
     pendingReads.clear();
-    completed = [];
+    reads.value = [];
     queues.clear();
     lastWrite.clear();
     checks.value = {};
   }
 
+  watch(() => auth.sessionVersion, clear, { flush: 'sync' });
+
   return {
     checks,
+    rangeStatus,
+    canWrite,
     fetchRange,
     fetchMonth,
     isChecked,

@@ -15,8 +15,9 @@ function setup() {
     chooseDirectory: vi.fn(), setPaused: vi.fn(), status: vi.fn(), disable: vi.fn(),
   };
   const post = vi.fn().mockResolvedValue({ factCount: 1, affectedDates: [] });
-  const start = () => startDesktopSync({ bridge, target, post, userId: 1, token: 'alice-token' });
-  return { start, target, bridge, post, unsubscribe };
+  const get = vi.fn().mockResolvedValue({ generation: 20 });
+  const start = () => startDesktopSync({ get, bridge, target, post, userId: 1, token: 'alice-token' });
+  return { start, target, bridge, get, post, unsubscribe };
 }
 
 describe('desktop sync lifetime', () => {
@@ -67,7 +68,7 @@ describe('desktop sync lifetime', () => {
         'alice-ticket', expect.any(Array), expect.any(Object), { scanId: 'scan1', bootstrapComplete: false },
       );
       expect(post.mock.calls.map((call) => call[0])).toEqual([
-        '/activity/sources/chatgpt-digest', '/chatgpt-activity/connection',
+        '/chatgpt-activity/connection', '/activity/sources/chatgpt-digest', '/chatgpt-activity/connection',
         '/chatgpt-activity/reconcile', '/chatgpt-activity/connection',
       ]);
     } finally {
@@ -87,7 +88,7 @@ it('does not announce a successful zero sync for unreadable directories and can 
     await vi.waitFor(() => expect(bridge.scan).toHaveBeenCalledOnce());
     expect(synced).not.toHaveBeenCalled();
     expect(syncState.value).toBe('unavailable');
-    expect(post.mock.calls[0]?.[1]).toEqual({ syncState: 'unavailable' });
+    expect(post.mock.calls.at(-1)?.[1]).toEqual({ syncState: 'unavailable', generation: 21, sequence: 1 });
     expect(bridge.acknowledge).not.toHaveBeenCalled();
     target.dispatchEvent(new Event('chatgpt-activity:check-now'));
     await vi.waitFor(() => expect(synced).toHaveBeenCalledOnce());
@@ -129,4 +130,47 @@ it('surfaces a failed progress write while keeping the successful local checkpoi
   } finally {
     stop();
   }
+});
+
+it('reports a failed archive as partial, including counters, without disclosing paths or declaring bootstrap complete', async () => {
+  const { syncProgress, syncState } = await import('./desktopSync');
+  const { start, bridge, post } = setup();
+  bridge.scan.mockResolvedValueOnce({ scanId: 'one', status: 'enabled', checked: 1, changed: 0, skipped: 1,
+    issues: ['missing_conversation_id', '/path/to/private.json'], bootstrap: true, digests: [] });
+  const stop = start();
+  try {
+    await vi.waitFor(() => expect(syncState.value).toBe('partial'));
+    expect(syncProgress.value).toMatchObject({ checked: 1, skipped: 1, issues: ['missing_conversation_id', 'invalid_archive'] });
+    expect(post.mock.calls.at(-1)?.[1]).toMatchObject({
+      generation: 21, sequence: 1, syncState: 'partial', checked: 1, skipped: 1, bootstrapComplete: false,
+      issues: ['missing_conversation_id', 'invalid_archive'],
+    });
+    expect(JSON.stringify(post.mock.calls)).not.toContain('/path/');
+    expect(bridge.acknowledge.mock.calls.at(-1)?.[3]).toMatchObject({ bootstrapComplete: false });
+  } finally { stop(); }
+});
+
+it('keeps in-flight reports in the retired generation and resumes with a new sequence', async () => {
+  const { reportDesktopControl, syncState } = await import('./desktopSync');
+  const { start, post, target } = setup();
+  let release!: () => void;
+  post.mockImplementation(async (path) => {
+    if (path.endsWith('/reconcile') && !release) return new Promise<void>(resolve => { release = resolve; });
+    return {};
+  });
+  const stop = start();
+  try {
+    await vi.waitFor(() => expect(release).toBeDefined());
+    target.dispatchEvent(new Event('chatgpt-activity:pause'));
+    syncState.value = 'paused';
+    await reportDesktopControl('alice-ticket', 'paused');
+    release();
+    target.dispatchEvent(new Event('chatgpt-activity:check-now'));
+    await vi.waitFor(() => expect(syncState.value).toBe('complete'));
+    expect(post.mock.calls.filter(([path]) => path.endsWith('/connection')).map(([, body]) =>
+      [body.syncState, body.generation, body.sequence])).toEqual([
+      ['enabled', 21, undefined], ['processing', 21, 1], ['paused', 22, undefined],
+      ['enabled', 23, undefined], ['processing', 23, 1], ['complete', 23, 2],
+    ]);
+  } finally { stop(); }
 });

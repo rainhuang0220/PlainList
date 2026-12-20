@@ -1,3 +1,4 @@
+import { businessNow } from '@/shared/clock/businessTime';
 import type { WeeklySummaryResponse } from '@plainlist/shared';
 import { VISIBLE_CLOSED_WEEK_LIMIT } from '@/features/chatgpt-activity/selectVisibleClosedWeeks';
 import { defineStore } from 'pinia';
@@ -77,7 +78,7 @@ export const useReviewsStore = defineStore('reviews', () => {
   }
 
   async function fetchYear(year: number) {
-    const today = new Date();
+    const today = businessNow();
     const end = new Date(year, 11, 31);
     const capped = end > today ? today : end;
     await fetchRange(`${year}-01-01`, toDateKey(capped));

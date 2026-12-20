@@ -216,13 +216,49 @@ test('only explicit outcomes become outputs, including mixed sentences', () => {
   assert.equal(mixed.dailySemanticFacts.some(fact => fact.status === 'planned'), true);
 });
 
-test('the fourth day remains attributable even if localFacts are capped and each day has identical text', () => {
-  const archive = parseArchive({
-    conversation_id: 'four', title: '测试记录', update_time: '2026-09-04T06:00:00Z',
-    messages: [1, 2, 3, 4].map(n => ({ message_id: 'm' + n, role: 'user',
-      occurred_at: '2026-09-0' + n + 'T06:00:00Z', content: '完成了 PlainList 当前版本的代码回归测试。' })),
+for (const length of [4, 9, 30]) {
+  test(`keeps local and semantic facts aligned over ${length} days of one conversation`, () => {
+    const days = Array.from({ length }, (_, i) => '2026-09-' + String(i + 1).padStart(2, '0'));
+    const archive = parseArchive({
+      conversation_id: 'multi', title: '测试记录', update_time: days.at(-1) + 'T06:00:00Z',
+      messages: days.map(day => ({ message_id: 'm' + day, role: 'user',
+        occurred_at: day + 'T06:00:00Z', content: '完成了 PlainList 当前版本的代码回归测试。' })),
+    });
+    const digest = buildLocalDigest(archive);
+    assert.deepEqual(digest.localFacts.map(fact => fact.dateKey), days);
+    assert.deepEqual(digest.dailySemanticFacts.map(fact => fact.dateKey), days);
+    assert.equal(digest.truncatedFacts, undefined);
   });
-  const digest = buildLocalDigest(archive);
-  assert.equal(digest.localFacts.length, 3);
-  assert.deepEqual(digest.dailySemanticFacts.map(fact => fact.dateKey), ['2026-09-01', '2026-09-02', '2026-09-03', '2026-09-04']);
+}
+
+test('only reported outcomes qualify as achievements before any topic-specific rewrite', () => {
+  const digest = content => buildLocalDigest(parseArchive({
+    conversation_id: 'claims', title: '实验记录', messages: [{
+      message_id: 'user', role: 'user', occurred_at: '2026-09-04T06:00:00Z', content,
+    }],
+  }));
+  for (const sentence of [
+    '明天要核对论文参考文献。', '明天要完成 PlainList 的代码封板。', '今天计划完成了论文参考文献核对。',
+    '完成了 PlainList 的封板，但最终延期。', '完成了 PlainList 发布，却又回滚了。',
+    '已完成 PlainList 回归测试，但是结果失败了。', '请核对论文参考文献。', '明天能不能完成 PlainList 封板？',
+    '未核对论文参考文献。', '帮忙核对论文参考文献。', '原定完成了 PlainList 发布，结果没做。',
+  ]) {
+    const result = digest(sentence);
+    assert.deepEqual(result.outputs, [], sentence);
+    assert.equal(result.dailySemanticFacts.some(fact =>
+      fact.status === 'completed' || /核对了|完成了|已发布/.test(fact.summary)), false, sentence);
+  }
+  assert.equal(digest('明天要核对论文参考文献。').dailySemanticFacts[0].status, 'planned');
+  assert.equal(digest('今天按既定计划完成了 PlainList 的代码回归测试。').outputs.length, 1);
+  assert.equal(digest('今天已核对论文参考文献。').dailySemanticFacts[0].status, 'completed');
+});
+test('reports each retained day when one day exceeds the per-day limit', () => {
+  const archive = parseArchive({
+    conversation_id: 'one-day', messages: [1,2,3,4].map(n => ({ message_id: String(n),
+      role: 'user', occurred_at: '2026-09-01T06:00:00Z', content: `完成了 PlainList 第${n}版的代码回归测试。` })),
+  });
+  const result = buildLocalDigest(archive);
+  assert.equal(result.truncatedFacts, 1);
+  assert.equal(result.localFacts.length, 3);
+  assert.equal(result.dailySemanticFacts.length, 3);
 });

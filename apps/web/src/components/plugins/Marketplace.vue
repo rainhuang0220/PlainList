@@ -177,6 +177,10 @@
           {{ t('marketplace.action_error', '插件操作失败。') }}
           <button class="mp-btn mp-retry" @click="retryAction">{{ retryText }}</button>
         </div>
+        <div v-if="marketplace.themeError && selectedId === 'theme-pack'" class="theme-error" role="alert">
+          {{ marketplace.themeError }}
+          <button type="button" :disabled="marketplace.themeLoading" @click="marketplace.retryTheme()">重试载入主题</button>
+        </div>
         <div class="mp-detail-body">
           <div class="mp-section">
             <div class="mp-section-label">{{ t('marketplace.description', 'Description') }}</div>
@@ -468,6 +472,7 @@ useDialogLayer(() => true, '#marketplace-view', onEscape);
 </script>
 
 <style scoped>
+.theme-error button { min-height: 44px; padding: 0 10px; text-decoration: underline; }
 #marketplace-view {
   position: fixed;
   inset: 0;

@@ -29,14 +29,17 @@ export async function saveGoalSnapshot(db: PoolConnection, owner: number, goal: 
   );
 }
 
-// Select the last revision first. Filtering 'active' inside the window
-// would resurrect a goal once the user pauses or archives it.
+// Choose the newest revision before filtering status. An archived goal
+// must not resurrect an older active revision. Compatible with MySQL 5.7.
 export const WEEK_GOALS_SQL = `
-  SELECT goal_id AS id, title, description, priority_rank, time_horizon, domain, success_signals, anti_goals, version
-    FROM (
-      SELECT s.*, ROW_NUMBER() OVER (PARTITION BY goal_id ORDER BY effective_week DESC) AS recency
-      FROM activity_goal_snapshots s
-      WHERE user_id = ? AND effective_week <= ?
-    ) week_goals
-    WHERE recency = 1 AND status = 'active'
-    ORDER BY priority_rank ASC, id ASC`;
+  SELECT s.goal_id AS id, s.title, s.description, s.priority_rank, s.time_horizon,
+         s.domain, s.success_signals, s.anti_goals, s.version
+  FROM activity_goal_snapshots s
+  JOIN (
+    SELECT user_id, goal_id, MAX(effective_week) AS effective_week
+    FROM activity_goal_snapshots
+    WHERE user_id = ? AND effective_week <= ?
+    GROUP BY user_id, goal_id
+  ) latest USING (user_id, goal_id, effective_week)
+  WHERE s.status = 'active'
+  ORDER BY s.priority_rank ASC, id ASC`;
