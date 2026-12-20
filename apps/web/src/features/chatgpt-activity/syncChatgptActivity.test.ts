@@ -65,3 +65,86 @@ describe('automatic ChatGPT activity sync', () => {
     expect(acknowledge).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('desktop session cancellation', () => {
+  function setup() {
+    const controller = new AbortController();
+    const input = {
+      signal: controller.signal, userScope: 'session-ticket', reason: 'startup',
+      scan: vi.fn().mockResolvedValue({
+        status: 'enabled', checked: 1, changed: 1, skipped: 0, bootstrap: true,
+        digests: [{ hash: 'hash1', digest: { sourceExternalId: 'one' } }],
+      }),
+      acknowledge: vi.fn().mockResolvedValue({ ok: true }),
+      postDigest: vi.fn().mockResolvedValue({ factCount: 1, affectedDates: [] }),
+      reconcile: vi.fn().mockResolvedValue({}),
+      sleep: vi.fn().mockResolvedValue(undefined),
+    };
+    return { input, controller };
+  }
+
+  it('does not scan after logout', async () => {
+    const { input, controller } = setup();
+    controller.abort();
+    await expect(syncChatgptActivity(input)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(input.scan).not.toHaveBeenCalled();
+  });
+
+  it('never retries a previous account digest after logout during backoff', async () => {
+    const { input, controller } = setup();
+    input.postDigest.mockRejectedValueOnce(new Error('provider unavailable'));
+    input.sleep.mockImplementation(async () => controller.abort());
+    await expect(syncChatgptActivity(input)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(input.postDigest).toHaveBeenCalledTimes(1);
+    expect(input.acknowledge).not.toHaveBeenCalled();
+  });
+
+  it.each(['postDigest', 'reconcile'] as const)('rejects late %s without persisting more progress', async (step) => {
+    const { input, controller } = setup();
+    input[step].mockImplementation(async () => {
+      controller.abort();
+      return { factCount: 1, affectedDates: [] };
+    });
+    await expect(syncChatgptActivity(input)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(input.acknowledge).toHaveBeenCalledTimes(step === 'postDigest' ? 0 : 1);
+  });
+
+  it('leaves bootstrap pending when the directory is unavailable', async () => {
+    const { input } = setup();
+    input.scan.mockResolvedValue({ status: 'unavailable', bootstrap: true, digests: [] });
+    await syncChatgptActivity(input);
+    expect(input.reconcile).not.toHaveBeenCalled();
+    expect(input.acknowledge).not.toHaveBeenCalled();
+  });
+});
+
+it('retries typed transport failures and includes semantic-only dates in the sync summary', async () => {
+  const postDigest = vi.fn().mockRejectedValueOnce({ kind: 'network' }).mockRejectedValueOnce({ kind: 'timeout' })
+    .mockResolvedValue({ factCount: 1, affectedDates: ['2026-09-01', '2026-09-04'] });
+  const result = await syncChatgptActivity({
+    userScope: 'session', reason: 'startup', acknowledge: vi.fn(), reconcile: vi.fn(), sleep: vi.fn(), postDigest,
+    scan: vi.fn().mockResolvedValue({ status: 'enabled', checked: 1, changed: 1, skipped: 0, digests: [{ hash: 'one',
+      digest: { sourceExternalId: 'one', dateKey: '2026-09-01', dailySemanticFacts: [{ dateKey: '2026-09-04' }] } }] }),
+  });
+  expect(postDigest).toHaveBeenCalledTimes(3);
+  expect(result).toMatchObject({ dateFrom: '2026-09-01', dateTo: '2026-09-04' });
+});
+
+it('settles in-flight checkpoints before reporting a partial failure and stops scheduling new digests', async () => {
+  let release!: (result: { factCount: number; affectedDates: string[] }) => void;
+  const inFlight = new Promise<{ factCount: number; affectedDates: string[] }>(resolve => { release = resolve; });
+  const postDigest = vi.fn().mockRejectedValueOnce(new Error('invalid')).mockReturnValueOnce(inFlight)
+    .mockResolvedValue({ factCount: 1, affectedDates: [] });
+  const acknowledge = vi.fn();
+  const reconcile = vi.fn();
+  const digests = ['bad', 'sent', 'queued'].map(id => ({ hash: id, digest: { sourceExternalId: id } }));
+  const result = syncChatgptActivity({
+    userScope: 'session', reason: 'startup', acknowledge, reconcile, postDigest, concurrency: 2,
+    scan: vi.fn().mockResolvedValue({ status: 'enabled', checked: 3, changed: 3, skipped: 0, digests }),
+  }).catch((error: Error) => ({ error, checkpoints: acknowledge.mock.calls.length }));
+  await vi.waitFor(() => expect(postDigest).toHaveBeenCalledTimes(2));
+  release({ factCount: 1, affectedDates: [] });
+  expect(await result).toMatchObject({ error: new Error('invalid'), checkpoints: 1 });
+  expect(postDigest).toHaveBeenCalledTimes(2);
+  expect(reconcile).not.toHaveBeenCalled();
+});

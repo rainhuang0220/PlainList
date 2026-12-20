@@ -8,6 +8,10 @@
         </div>
         <div id="clock-date">{{ dateStr }}</div>
         <div id="clock-week">{{ weekDayLabel }}</div>
+        <button type="button" class="continue-today" @click="$emit('today')">
+          {{ t('clock.continue_today', i18n.locale === 'zh-CN' ? '继续今天' : 'Continue today') }}
+          <span aria-hidden="true">↓</span>
+        </button>
         <div class="clock-motto">{{ t('clock.motto', 'Every second is irreversible.') }}</div>
       </div>
       <div class="progress-panel">
@@ -50,6 +54,8 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useI18nStore } from '@/shared/i18n/useI18nStore'
+
+defineEmits(['today'])
 
 const i18n = useI18nStore()
 function t(key, fallback, params) { return i18n.t(key, fallback, params) }
@@ -122,3 +128,31 @@ onMounted(() => {
 
 onUnmounted(() => clearInterval(timer))
 </script>
+
+<style scoped>
+.continue-today {
+  display: inline-flex;
+  align-items: center;
+  gap: 16px;
+  margin-top: 20px;
+  min-height: 44px;
+  padding: 8px 18px;
+  border: 1px solid currentColor;
+  border-radius: 24px;
+  background: transparent;
+  font: inherit;
+  font-size: 14px;
+  color: var(--bg);
+  cursor: pointer;
+}
+.continue-today:hover, .continue-today:focus-visible {
+  background: var(--bg);
+  color: var(--dark);
+}
+@media (max-width: 768px), (max-height: 620px) {
+  #s1 { height: auto; max-height: none; min-height: 100vh; min-height: 100svh; }
+  .s1-grid { height: auto; min-height: min-content; }
+  .progress-panel { gap: 14px; }
+  .clock-motto { margin-top: 14px; }
+}
+</style>

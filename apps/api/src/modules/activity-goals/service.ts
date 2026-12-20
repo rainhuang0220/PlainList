@@ -1,11 +1,14 @@
 import type { AuthenticatedUser } from '@plainlist/shared';
 import {
-  activityGoalIdParamSchema,
+  activityGoalIdParamSchema, archiveActivityGoalSchema,
   createActivityGoalSchema,
   updateActivityGoalSchema,
   type CreateActivityGoalInput,
 } from '@plainlist/shared';
 import { pool } from '../../db/pool';
+import type { PoolConnection } from 'mysql2/promise';
+import { withTransaction } from '../../db/transaction';
+import { lockGoalOwner, saveGoalSnapshot } from './snapshots';
 
 type GoalStatus = 'active' | 'paused' | 'achieved' | 'archived';
 interface GoalRow {
@@ -40,19 +43,12 @@ function mapGoal(row: GoalRow): ActivityGoalRecord {
   };
 }
 
-async function findGoal(userId: number, id: number): Promise<ActivityGoalRecord | null> {
-  const [rows] = await pool.query(
+async function findGoal(db: PoolConnection, userId: number, id: number): Promise<ActivityGoalRecord | null> {
+  const [rows] = await db.query(
     `SELECT id, title, description, priority_rank, time_horizon, status, domain, success_signals, anti_goals, version, created_at, updated_at
      FROM activity_goals WHERE id = ? AND user_id = ?`, [id, userId],
   );
   return Array.isArray(rows) && rows.length ? mapGoal(rows[0] as GoalRow) : null;
-}
-
-async function dirtyWeekly(userId: number): Promise<void> {
-  await pool.query(
-    `UPDATE weekly_activity_intelligence SET status = 'dirty', content = NULL, error_code = NULL
-     WHERE user_id = ? AND status <> 'generating'`, [userId],
-  );
 }
 
 export async function listActivityGoals(user: AuthenticatedUser, includeInactive = true): Promise<ActivityGoalRecord[]> {
@@ -67,15 +63,18 @@ export async function listActivityGoals(user: AuthenticatedUser, includeInactive
 export async function createActivityGoal(user: AuthenticatedUser, payload: unknown): Promise<ActivityGoalRecord> {
   if (user.isAdmin) throw serviceError(403, 'admin account is read-only');
   const input: CreateActivityGoalInput = createActivityGoalSchema.parse(payload);
-  const [result] = await pool.query(
-    `INSERT INTO activity_goals (user_id, title, description, priority_rank, time_horizon, status, domain, success_signals, anti_goals)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [user.id, input.title, input.description ?? null, input.priorityRank, input.timeHorizon, input.status, input.domain ?? null, JSON.stringify(input.successSignals), JSON.stringify(input.antiGoals)],
-  );
-  const goal = await findGoal(user.id, Number((result as { insertId: number }).insertId));
-  if (!goal) throw serviceError(500, 'goal was not created');
-  await dirtyWeekly(user.id);
-  return goal;
+  return withTransaction(async db => {
+    await lockGoalOwner(db, user.id);
+    const [result] = await db.query(
+      `INSERT INTO activity_goals (user_id, title, description, priority_rank, time_horizon, status, domain, success_signals, anti_goals)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [user.id, input.title, input.description ?? null, input.priorityRank, input.timeHorizon, input.status, input.domain ?? null, JSON.stringify(input.successSignals), JSON.stringify(input.antiGoals)],
+    );
+    const goal = await findGoal(db, user.id, Number((result as { insertId: number }).insertId));
+    if (!goal) throw serviceError(500, 'goal was not created');
+    await saveGoalSnapshot(db, user.id, goal);
+    return goal;
+  });
 }
 
 export async function updateActivityGoal(user: AuthenticatedUser, params: unknown, payload: unknown): Promise<ActivityGoalRecord> {
@@ -89,14 +88,24 @@ export async function updateActivityGoal(user: AuthenticatedUser, params: unknow
   if (input.antiGoals !== undefined) { fields.push('anti_goals = ?'); values.push(JSON.stringify(input.antiGoals)); }
   if (!fields.length) throw serviceError(400, 'no fields to update');
   fields.push('version = version + 1');
-  const [result] = await pool.query(`UPDATE activity_goals SET ${fields.join(', ')} WHERE id = ? AND user_id = ?`, [...values, id, user.id]);
-  if (!Number((result as { affectedRows: number }).affectedRows)) throw serviceError(404, 'activity goal not found');
-  const goal = await findGoal(user.id, id);
-  if (!goal) throw serviceError(404, 'activity goal not found');
-  await dirtyWeekly(user.id);
-  return goal;
+  return withTransaction(async db => {
+    await lockGoalOwner(db, user.id);
+    const [result] = await db.query(
+      `UPDATE activity_goals SET ${fields.join(', ')} WHERE id = ? AND user_id = ? AND version = ?`,
+      [...values, id, user.id, input.version],
+    );
+    const goal = await findGoal(db, user.id, id);
+    if (!goal) throw serviceError(404, 'activity goal not found');
+    if (!Number((result as { affectedRows: number }).affectedRows)) {
+      throw serviceError(409, '目标已被修改，请刷新后再提交。');
+    }
+    await saveGoalSnapshot(db, user.id, goal);
+    return goal;
+  });
 }
 
-export async function archiveActivityGoal(user: AuthenticatedUser, params: unknown): Promise<ActivityGoalRecord> {
-  return updateActivityGoal(user, params, { status: 'archived' });
+export async function archiveActivityGoal(user: AuthenticatedUser, params: unknown, payload: unknown): Promise<ActivityGoalRecord> {
+  if (user.isAdmin) throw serviceError(403, 'admin account is read-only');
+  const { version } = archiveActivityGoalSchema.parse(payload);
+  return updateActivityGoal(user, params, { version, status: 'archived' });
 }

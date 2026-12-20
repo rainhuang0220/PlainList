@@ -1,5 +1,6 @@
 import { isFullClosedWeek, WEEKLY_SUMMARY_PROMPT_VERSION, type WeeklySummaryContent } from '@plainlist/shared';
 import {
+  attributedEntries,
   buildWeeklySummarySystemPrompt,
   buildWeeklySummaryUserPrompt,
   composeDeterministicWeeklyContent,
@@ -97,12 +98,13 @@ export function composeDeterministicCurrentWeekProgress(
   };
 
   for (const day of relevantDays) {
-    const body = stripDayChrome(day.chatgptJournal?.trim() || day.diary?.trim() || '');
-    let lastSubject = '本周';
-    for (const item of splitItems(body)) {
-      const subject = subjectOf(item, lastSubject);
-      lastSubject = subject;
-      push(subject, remainderAfterSubject(item, subject));
+    for (const entry of attributedEntries(day)) {
+      let lastSubject = '本周';
+      for (const item of splitItems(stripDayChrome(entry.text))) {
+        const subject = subjectOf(item, lastSubject);
+        lastSubject = subject;
+        push(subject, entry.label + remainderAfterSubject(item, subject));
+      }
     }
     for (const item of day.items.filter((entry) => entry.done)) {
       push(item.name, '已完成');
@@ -151,7 +153,7 @@ export function buildCurrentWeekProgressSystemPrompt(): string {
 export function buildCurrentWeekProgressUserPrompt(evidence: WeeklyEvidencePayload): string {
   return [
     '下面是本周已完成日期范围内的证据。写成主题化的本周进展，不要写成日记。',
-    'chatgptJournal 是每日小记，只作素材，不要保留它的日期标题。',
+    'chatgptJournal 是每日小记，只作素材，不要保留它的日期标题。若与手写日记冲突，请分别标注来源。',
     '',
     JSON.stringify(evidence),
   ].join('\n');

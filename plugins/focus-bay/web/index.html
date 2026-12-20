@@ -508,7 +508,7 @@
 
   // ---------- session state ----------
   const S = {
-    running: false, paused: false,
+    running: false, paused: null, pausedAt: null,
     startedAt: null, lastTickAt: null,
     focusMs: 0, distractMs: 0,
     longestStreakMs: 0, streakStart: null,
@@ -536,7 +536,7 @@
 
   function startSession() {
     Object.assign(S, {
-      running: true, paused: false,
+      running: true, paused: null, pausedAt: null,
       startedAt: Date.now(), lastTickAt: Date.now(),
       focusMs: 0, distractMs: 0, longestStreakMs: 0,
       streakStart: Date.now(), pickups: 0,
@@ -550,16 +550,21 @@
   function pauseSession(auto) {
     if (!S.running || S.paused) return;
     flushTimers();
-    S.paused = true;
+    S.paused = auto ? 'detection' : 'manual';
+    S.pausedAt = S.lastTickAt;
+    S.longestStreakMs = Math.max(S.longestStreakMs, liveStreakMs());
     pushEvent('session-pause', auto ? '自动暂停（检测到手机）' : '会话暂停');
     renderControls();
   }
 
   function resumeSession(auto) {
     if (!S.running || !S.paused) return;
-    S.paused = false;
-    S.lastTickAt = Date.now();
-    if (!S.phoneOn) S.streakStart = Date.now();
+    if (auto && S.paused !== 'detection') return;
+    const now = Date.now();
+    if (S.streakStart != null) S.streakStart += now - S.pausedAt;
+    if (S.phoneOnSince != null) S.phoneOnSince += now - S.pausedAt;
+    S.paused = S.pausedAt = null;
+    S.lastTickAt = now;
     pushEvent('session-resume', auto ? '自动恢复' : '会话恢复');
     renderControls();
   }
@@ -569,11 +574,11 @@
     flushTimers();
     const now = Date.now();
     if (S.streakStart != null && !S.phoneOn) {
-      S.longestStreakMs = Math.max(S.longestStreakMs, now - S.streakStart);
+      S.longestStreakMs = Math.max(S.longestStreakMs, liveStreakMs());
     }
     history.push({
       startedAt: S.startedAt, endedAt: now,
-      totalMs: now - S.startedAt,
+      totalMs: S.focusMs + S.distractMs,
       focusMs: S.focusMs, distractionMs: S.distractMs,
       distractionCount: S.pickups,
       longestStreakMs: S.longestStreakMs,
@@ -581,10 +586,12 @@
     });
     history = history.slice(-30);
     saveHistory();
-    pushEvent('session-end', '会话结束 · ' + fmtDur(now - S.startedAt));
+    pushEvent('session-end', '会话结束 · ' + fmtDur(S.focusMs + S.distractMs));
     S.running = false;
-    S.paused = false;
+    S.paused = S.pausedAt = null;
+    releaseCamera();
     renderControls();
+    renderLive();
     renderHistory();
   }
 
@@ -595,7 +602,7 @@
     flushTimers();
     const now = Date.now();
     if (detected && !S.phoneOn) {
-      if (S.streakStart != null) S.longestStreakMs = Math.max(S.longestStreakMs, now - S.streakStart);
+      if (S.streakStart != null) S.longestStreakMs = Math.max(S.longestStreakMs, liveStreakMs());
       S.phoneOn = true;
       S.phoneOnSince = now;
       S.pickups += 1;
@@ -621,7 +628,7 @@
   }
   function liveStreakMs() {
     if (!S.running || S.phoneOn || S.streakStart == null) return 0;
-    return Date.now() - S.streakStart;
+    return (S.pausedAt ?? Date.now()) - S.streakStart;
   }
 
   // ---------- beep ----------
@@ -645,7 +652,7 @@
   // would hit the site root and return HTML, silently killing detection.
   async function pingHealth() {
     try {
-      const res = await fetch('healthz');
+      const res = await fetch('healthz', { signal: media.signal });
       if (!res.ok) return { ok: false };
       return await res.json();
     } catch { return { ok: false }; }
@@ -653,7 +660,7 @@
 
   async function detect(dataUrl) {
     const res = await fetch('detect', {
-      method: 'POST',
+      method: 'POST', signal: media.signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ image: dataUrl, min_conf: settings.minConf, imgsz: settings.imgsz }),
     });
@@ -665,6 +672,7 @@
   const video = $('video');
   const overlay = $('overlay');
   const captureCanvas = document.createElement('canvas');
+  let media = new AbortController();
   let stream = null;
   let cameraOn = false;
   let inFlight = false;
@@ -682,11 +690,19 @@
     let lastErr = null;
     for (const constraints of attempts) {
       try {
-        const gum = navigator.mediaDevices.getUserMedia(constraints);
-        const timeout = new Promise((_, rej) =>
-          setTimeout(() => rej(Object.assign(new Error('timeout'), { name: 'TimeoutError' })), 8000),
-        );
-        return await Promise.race([gum, timeout]);
+        let timer, expired = false;
+        const gum = navigator.mediaDevices.getUserMedia(constraints).then(result => {
+          if (expired) result.getTracks().forEach(track => track.stop());
+          return result;
+        });
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            expired = true;
+            reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' }));
+          }, 8000);
+        });
+        try { return await Promise.race([gum, timeout]); }
+        finally { clearTimeout(timer); }
       } catch (err) {
         lastErr = err;
         if (err && (err.name === 'NotAllowedError' || err.name === 'TimeoutError')) throw err;
@@ -716,7 +732,22 @@
     });
   }
 
+  function releaseCamera() {
+    stopLoops();
+    media.abort();
+    cameraOn = inFlight = false;
+    stream?.getTracks().forEach(t => t.stop());
+    stream = video.srcObject = null;
+    overlay.width = captureCanvas.width = 0;
+    $('startBtn').disabled = true;
+    $('placeholder').hidden = false;
+    $('previewBtn').hidden = $('privacyPane').hidden = $('engineBanner').hidden = true;
+  }
+
   async function startCamera() {
+    media.abort();
+    media = new AbortController();
+    const { signal } = media;
     const btn = $('camBtn'), btnTxt = $('camBtnTxt'), errEl = $('camError');
     btn.disabled = true; btnTxt.textContent = '请求权限…'; errEl.hidden = true;
     try {
@@ -728,7 +759,9 @@
         stream.getTracks().forEach((t) => t.stop());
         stream = null;
       }
-      stream = await requestCameraStream();
+      const acquired = await requestCameraStream();
+      if (signal.aborted) return acquired.getTracks().forEach(track => track.stop());
+      stream = acquired;
       video.muted = true;
       video.playsInline = true;
       video.setAttribute('playsinline', '');
@@ -742,20 +775,24 @@
         await Promise.race([video.play().catch(() => {}), new Promise((r) => setTimeout(r, 800))]);
         hasFrame = await waitForVideoFrame(video, 2000);
       }
+      if (signal.aborted) return;
+      if (!hasFrame) {
+        releaseCamera();
+        errEl.textContent = '未收到画面，请检查摄像头占用后重试。';
+        errEl.hidden = false;
+        return;
+      }
       cameraOn = true;
       $('placeholder').hidden = true;
       $('previewBtn').hidden = false;
       $('startBtn').disabled = false;
       applyPreviewMode();
-      if (!hasFrame) {
-        errEl.textContent = '摄像头已授权，但还没有收到画面。请确认没有其他应用独占摄像头，或重启 PlainList 后再试。';
-        errEl.hidden = false;
-      } else {
-        errEl.hidden = true;
-      }
+      errEl.hidden = true;
       checkEngine();
       startLoops();
     } catch (err) {
+      if (signal.aborted) return;
+      releaseCamera();
       const name = (err && err.name) || '';
       const msg = (err && err.message) || '';
       let tip = '无法访问摄像头：' + msg;
@@ -789,7 +826,9 @@
 
   async function checkEngine() {
     const t0 = performance.now();
+    const { signal } = media;
     const health = await pingHealth();
+    if (signal.aborted) return;
     const dt = Math.round(performance.now() - t0);
     const was = S.engineOnline;
     if (health.ok) {
@@ -818,6 +857,8 @@
   }
 
   async function runDetectFrame() {
+    if (S.paused === 'manual') return;
+    const { signal } = media;
     if (inFlight || !cameraOn || video.readyState < 2 || S.engineOnline === false) return;
     inFlight = true;
     try {
@@ -832,6 +873,7 @@
       const dataUrl = captureCanvas.toDataURL('image/jpeg', 0.7);
 
       const result = await detect(dataUrl);
+      if (signal.aborted || S.paused === 'manual') return;
       drawOverlay(result.boxes);
 
       const phoneBox = result.boxes
@@ -839,18 +881,19 @@
         .sort((a, b) => b.conf - a.conf)[0];
       const detected = !!phoneBox;
 
+      if (!detected && S.paused === 'detection') resumeSession(true);
       reportDetection(detected, phoneBox ? phoneBox.conf : 0, result.inference_ms);
 
       if (settings.pauseOnDistraction && S.running) {
         if (detected && !S.paused) pauseSession(true);
-        else if (!detected && S.paused) resumeSession(true);
       }
       if (S.engineOnline !== true) { S.engineOnline = true; renderEngine(); }
     } catch (err) {
+      if (signal.aborted) return;
       S.engineOnline = false;
       renderEngine();
     } finally {
-      inFlight = false;
+      if (!signal.aborted) inFlight = false;
     }
   }
 
@@ -971,7 +1014,7 @@
     $('statBest').textContent = fmtDur(Math.max(S.longestStreakMs, liveStreakMs()));
     $('framesCount').textContent = S.frames;
     $('livePct').textContent = (f + d) > 0 ? Math.round((f / (f + d)) * 100) + '%' : '—';
-    $('clock').textContent = S.startedAt && S.running ? fmtHms(Date.now() - S.startedAt) : '00:00';
+    $('clock').textContent = S.startedAt && S.running ? fmtHms(f + d) : '00:00';
 
     const st = $('statusChip');
     st.classList.remove('live', 'alert', 'paused');
@@ -997,18 +1040,20 @@
       return;
     }
     const now = Date.now();
-    const end = S.running ? now : (S.events.find((e) => e.type === 'session-end') || {}).ts || now;
+    const end = S.running ? (S.pausedAt ?? now) : (S.events.find((e) => e.type === 'session-end') || {}).ts || now;
     const win = Math.max(end - S.startedAt, 60000);
 
-    const evts = [...S.events].reverse().filter((e) => e.type === 'phone-on' || e.type === 'phone-off');
-    let cursor = S.startedAt, on = false;
+    const evts = [...S.events].reverse().filter(e => ['phone-on', 'phone-off', 'session-pause', 'session-resume'].includes(e.type));
+    let cursor = S.startedAt, on = false, paused = false;
     const segs = [];
     for (const e of evts) {
-      if (e.ts > cursor) segs.push({ s: cursor, e: e.ts, on });
+      if (!paused && e.ts > cursor) segs.push({ s: cursor, e: e.ts, on });
       cursor = e.ts;
-      on = e.type === 'phone-on';
+      if (e.type === 'session-pause') paused = true;
+      else if (e.type === 'session-resume') paused = false;
+      else on = e.type === 'phone-on';
     }
-    if (cursor < end) segs.push({ s: cursor, e: end, on });
+    if (!paused && cursor < end) segs.push({ s: cursor, e: end, on });
 
     for (const seg of segs) {
       const el = document.createElement('div');
@@ -1019,7 +1064,7 @@
       tl.appendChild(el);
     }
     $('tlCursor').style.left = Math.min(100, ((end - S.startedAt) / win) * 100) + '%';
-    $('tlMeta').textContent = fmtHms(end - S.startedAt) + ' · ' + S.pickups + ' 次拿起';
+    $('tlMeta').textContent = fmtHms(liveFocusMs() + liveDistractMs()) + ' · ' + S.pickups + ' 次拿起';
     $('axisHalf').textContent = fmtHms(win / 2);
     $('axisEnd').textContent = fmtHms(win);
   }
@@ -1110,9 +1155,7 @@
     saveSettings();
   });
 
-  window.addEventListener('beforeunload', () => {
-    if (stream) stream.getTracks().forEach((t) => t.stop());
-  });
+  window.addEventListener('pagehide', releaseCamera);
 
   // boot
   renderControls();

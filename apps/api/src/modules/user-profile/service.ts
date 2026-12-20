@@ -14,6 +14,8 @@ import {
   userProfileTraitIdParamSchema,
 } from '@plainlist/shared';
 import { pool } from '../../db/pool';
+import { withTransaction } from '../../db/transaction';
+import type { PoolConnection } from 'mysql2/promise';
 import { extractProfileEvidenceFromReviews, type ProfileEvidenceCandidate } from './extractor';
 import { composeUserPortrait, type ProfileFact } from './composer';
 
@@ -22,6 +24,8 @@ function serviceError(status: number, message: string): Error & { status: number
 }
 
 interface TraitRow {
+  manual_title?: string | null;
+  manual_impact_ratio?: string | number | null;
   id: number;
   trait_key: string;
   title: string;
@@ -98,11 +102,14 @@ function mapTrait(row: TraitRow, evidence?: UserProfileEvidenceRecord[]): UserPr
   return {
     id: row.id,
     traitKey: row.trait_key,
-    title: row.title,
+    title: row.manual_title ?? row.title,
+    suggestedTitle: row.title,
+    suggestedImpactRatio: asRatio(row.impact_ratio),
+    hasOverrides: row.manual_title != null || row.manual_impact_ratio != null || userSummary != null,
     generatedSummary: row.generated_summary,
     userSummary,
     effectiveSummary: userSummary?.trim() || row.generated_summary,
-    impactRatio: asRatio(row.impact_ratio),
+    impactRatio: asRatio(row.manual_impact_ratio ?? row.impact_ratio),
     confidence: asRatio(row.confidence),
     supportCount: row.support_count,
     enabled: Boolean(row.enabled),
@@ -125,13 +132,13 @@ function mapRun(row: RunRow): UserProfileRunRecord {
   };
 }
 
-async function selectTraits(userId: number): Promise<TraitRow[]> {
-  const [rows] = await pool.query(
-    `SELECT id, trait_key, title, generated_summary, user_summary, impact_ratio, confidence,
+async function selectTraits(userId: number, db: Pick<PoolConnection, 'query'> = pool): Promise<TraitRow[]> {
+  const [rows] = await db.query(
+    `SELECT id, trait_key, title, manual_title, manual_impact_ratio, generated_summary, user_summary, impact_ratio, confidence,
             support_count, enabled, last_evidence_date, updated_at
      FROM user_profile_traits
      WHERE user_id = ?
-     ORDER BY enabled DESC, impact_ratio DESC, support_count DESC, updated_at DESC`,
+     ORDER BY enabled DESC, COALESCE(manual_impact_ratio, impact_ratio) DESC, support_count DESC, updated_at DESC`,
     [userId],
   );
   return Array.isArray(rows) ? rows as TraitRow[] : [];
@@ -218,8 +225,14 @@ export async function updateUserProfileTrait(
   const fields: string[] = [];
   const values: unknown[] = [];
 
+  if (input.resetOverrides) {
+    if (input.title !== undefined || input.impactRatio !== undefined || input.userSummary !== undefined) {
+      throw serviceError(400, '请单独提交恢复建议操作。');
+    }
+    fields.push('manual_title = NULL', 'manual_impact_ratio = NULL', 'user_summary = NULL');
+  }
   if (input.title !== undefined) {
-    fields.push('title = ?');
+    fields.push('manual_title = ?');
     values.push(input.title);
   }
   if (input.userSummary !== undefined) {
@@ -227,7 +240,7 @@ export async function updateUserProfileTrait(
     values.push(input.userSummary?.trim() ? input.userSummary.trim() : null);
   }
   if (input.impactRatio !== undefined) {
-    fields.push('impact_ratio = ?');
+    fields.push('manual_impact_ratio = ?');
     values.push(input.impactRatio);
   }
   if (input.enabled !== undefined) {
@@ -249,7 +262,7 @@ export async function updateUserProfileTrait(
   }
 
   const [rows] = await pool.query(
-    `SELECT id, trait_key, title, generated_summary, user_summary, impact_ratio, confidence,
+    `SELECT id, trait_key, title, manual_title, manual_impact_ratio, generated_summary, user_summary, impact_ratio, confidence,
             support_count, enabled, last_evidence_date, updated_at
      FROM user_profile_traits
      WHERE id = ? AND user_id = ?`,
@@ -314,7 +327,7 @@ export async function loadProfileCorpus(userId: number): Promise<ProfileFact[]> 
   }
 
   const [planRows] = await pool.query(
-    `SELECT name, description, type, created_at FROM plans WHERE user_id = ?`,
+    `SELECT name, description, type, created_at FROM plans WHERE user_id = ? AND deleted_at IS NULL`,
     [userId],
   );
   for (const row of Array.isArray(planRows) ? planRows : []) {
@@ -330,7 +343,8 @@ export async function loadProfileCorpus(userId: number): Promise<ProfileFact[]> 
   const [checkRows] = await pool.query(
     `SELECT c.check_date, p.name
      FROM checks c INNER JOIN plans p ON p.id = c.plan_id
-     WHERE p.user_id = ? AND c.done = 1`,
+     WHERE p.user_id = ? AND p.deleted_at IS NULL AND c.done = 1
+       AND (p.stopped_from IS NULL OR c.check_date < p.stopped_from)`,
     [userId],
   );
   for (const row of Array.isArray(checkRows) ? checkRows : []) {
@@ -382,7 +396,7 @@ export async function loadProfileCorpus(userId: number): Promise<ProfileFact[]> 
     pushFact(facts, {
       date: asDateKey(item.journal_date),
       kind: 'journal',
-      text: String(item.summary_markdown || '').replace(/[#*\-]/g, '').slice(0, 240),
+      text: String(item.summary_markdown || '').replace(/[#*-]/g, '').slice(0, 240),
       baseWeight: 0.66,
     });
   }
@@ -407,8 +421,8 @@ export async function loadProfileCorpus(userId: number): Promise<ProfileFact[]> 
   return facts;
 }
 
-async function ensureTrait(userId: number, candidate: ProfileEvidenceCandidate): Promise<number> {
-  await pool.query(
+async function ensureTrait(db: PoolConnection, userId: number, candidate: ProfileEvidenceCandidate): Promise<number> {
+  await db.query(
     `INSERT INTO user_profile_traits (user_id, trait_key, title, generated_summary)
      VALUES (?, ?, ?, ?)
      ON DUPLICATE KEY UPDATE
@@ -417,7 +431,7 @@ async function ensureTrait(userId: number, candidate: ProfileEvidenceCandidate):
     [userId, candidate.traitKey, candidate.title, candidate.generatedSummary],
   );
 
-  const [rows] = await pool.query(
+  const [rows] = await db.query(
     'SELECT id FROM user_profile_traits WHERE user_id = ? AND trait_key = ?',
     [userId, candidate.traitKey],
   );
@@ -427,12 +441,12 @@ async function ensureTrait(userId: number, candidate: ProfileEvidenceCandidate):
   return Number((rows[0] as { id: number }).id);
 }
 
-async function insertEvidence(userId: number, candidate: ProfileEvidenceCandidate): Promise<void> {
-  const traitId = await ensureTrait(userId, candidate);
-  await pool.query(
-    `INSERT IGNORE INTO user_profile_evidence
+async function insertEvidence(db: PoolConnection, userId: number, candidate: ProfileEvidenceCandidate): Promise<void> {
+  const traitId = await ensureTrait(db, userId, candidate);
+  await db.query(
+    `INSERT INTO user_profile_evidence
        (trait_id, user_id, review_date, excerpt, observation, impact_note, weight, source_hash)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE weight = VALUES(weight)`,
     [
       traitId,
       userId,
@@ -446,14 +460,14 @@ async function insertEvidence(userId: number, candidate: ProfileEvidenceCandidat
   );
 }
 
-async function refreshTraitAggregates(userId: number): Promise<void> {
-  const [traits] = await pool.query('SELECT id FROM user_profile_traits WHERE user_id = ?', [userId]);
+async function refreshTraitAggregates(db: PoolConnection, userId: number): Promise<void> {
+  const [traits] = await db.query('SELECT id FROM user_profile_traits WHERE user_id = ?', [userId]);
   if (!Array.isArray(traits)) {
     return;
   }
 
   for (const row of traits as Array<{ id: number }>) {
-    const [aggregateRows] = await pool.query(
+    const [aggregateRows] = await db.query(
       `SELECT COUNT(*) AS support_count, AVG(weight) AS avg_weight, MAX(review_date) AS last_evidence_date
        FROM user_profile_evidence
        WHERE user_id = ? AND trait_id = ?`,
@@ -469,7 +483,7 @@ async function refreshTraitAggregates(userId: number): Promise<void> {
     const confidence = Math.min(0.95, supportCount <= 0 ? 0 : 0.35 + supportCount * 0.12);
     const impactRatio = Math.min(0.85, supportCount <= 0 ? 0 : avgWeight * Math.min(1, supportCount / 6));
 
-    await pool.query(
+    await db.query(
       `UPDATE user_profile_traits
        SET support_count = ?, confidence = ?, impact_ratio = ?, last_evidence_date = ?
        WHERE id = ? AND user_id = ?`,
@@ -486,6 +500,7 @@ async function refreshTraitAggregates(userId: number): Promise<void> {
 }
 
 async function recordRun(
+  db: Pick<PoolConnection, 'query'>,
   userId: number,
   fromDate: string,
   toDate: string,
@@ -493,7 +508,7 @@ async function recordRun(
   evidenceCount: number,
   message?: string,
 ): Promise<void> {
-  await pool.query(
+  await db.query(
     `INSERT INTO user_profile_runs (user_id, from_date, to_date, status, model, message, evidence_count)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
     [userId, fromDate, toDate, status, 'local-rules', message ?? null, evidenceCount],
@@ -527,28 +542,28 @@ export async function analyzeUserProfile(user: AuthenticatedUser, payload: unkno
   const toDate = dates.at(-1) ?? today;
 
   try {
-    await pool.query('DELETE FROM user_profile_evidence WHERE user_id = ?', [user.id]);
-    for (const candidate of candidates) {
-      await insertEvidence(user.id, candidate);
-    }
-    await refreshTraitAggregates(user.id);
-    await recordRun(user.id, fromDate, toDate, 'success', candidates.length);
-
-    const traits = await selectTraits(user.id);
-    return {
-      ok: true,
-      evidenceCount: candidates.length,
-      traitCount: traits.filter((trait) => trait.support_count > 0).length,
-      model: 'local-rules',
-    };
+    return await withTransaction(async db => {
+      await db.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [user.id]);
+      await db.query('DELETE FROM user_profile_evidence WHERE user_id = ?', [user.id]);
+      for (const candidate of candidates) await insertEvidence(db, user.id, candidate);
+      await refreshTraitAggregates(db, user.id);
+      await recordRun(db, user.id, fromDate, toDate, 'success', candidates.length);
+      const traits = await selectTraits(user.id, db);
+      return {
+        ok: true as const,
+        evidenceCount: candidates.length,
+        traitCount: traits.filter(trait => trait.support_count > 0).length,
+        model: 'local-rules',
+      };
+    });
   } catch (error) {
     await recordRun(
-      user.id,
+      pool, user.id,
       fromDate,
       toDate,
       'failed',
       candidates.length,
-      error instanceof Error ? error.message.slice(0, 500) : 'unknown error',
+      '画像分析失败，原记录已保留。',
     );
     throw error;
   }
@@ -559,11 +574,11 @@ export async function loadEnabledProfileTraitsForIntake(
   limit = 4,
 ): Promise<UserProfileTraitRecord[]> {
   const [rows] = await pool.query(
-    `SELECT id, trait_key, title, generated_summary, user_summary, impact_ratio, confidence,
+    `SELECT id, trait_key, title, manual_title, manual_impact_ratio, generated_summary, user_summary, impact_ratio, confidence,
             support_count, enabled, last_evidence_date, updated_at
      FROM user_profile_traits
-     WHERE user_id = ? AND enabled = 1 AND support_count > 0 AND impact_ratio > 0
-     ORDER BY impact_ratio DESC, confidence DESC, support_count DESC
+     WHERE user_id = ? AND enabled = 1 AND support_count > 0 AND COALESCE(manual_impact_ratio, impact_ratio) > 0
+     ORDER BY COALESCE(manual_impact_ratio, impact_ratio) DESC, confidence DESC, support_count DESC
      LIMIT ?`,
     [userId, limit],
   );

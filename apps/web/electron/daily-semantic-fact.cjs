@@ -127,7 +127,7 @@ function splitSentences(text) {
   return String(text || '')
     .replace(/\n+/g, '。')
     .split(/(?<=[。！？!?；;])/)
-    .map((item) => item.replace(/[。！？!?；;]+$/u, '').trim())
+    .map((item) => item.replace(/[。！!；;]+$/u, '').trim())
     .filter(Boolean);
 }
 
@@ -144,10 +144,18 @@ function topicFrom(text, title) {
   return '工作';
 }
 
+// Classify the original sentence before removing questions or rewriting verbs.
+function notAsserted(text) {
+  return /不(?:对|会|再|能|要|打算|准备|是|做|完成|封板|发布|合入|修复)|未(?:能|有|曾|完成|修复|解决|发布|封板|合入)|尚未|并未|还没|没有|没能|没(?:做|完成|封板|修复|发布)|取消|暂缓|放弃/.test(text)
+    || /[?？]|(?:吗|呢)[。!！]?$|是否|如果|假设|可能|或许|也许|好像|大概|似乎|不确定|能否|可以吗|据说/.test(text)
+    || /请|帮我|麻烦|希望|需要你|能不能|能否|要求|能帮|给我/.test(text);
+}
+
 function statusFrom(text) {
-  if (/(已完成|完成了|已修复|已发布|发布完成|封板|合入|写完|可以当产品用)/.test(text)) return 'completed';
-  if (/(明天|计划|下一步|准备安装|请装)/.test(text) && !/(已完成|完成了|已发布)/.test(text)) return 'planned';
-  if (/(修复|排查|推进|继续|修改|重写|核对)/.test(text)) return 'progress';
+  if (notAsserted(text)) return 'discussed';
+  if (/明天|下周|计划|下一步|准备|打算|预计|将要|即将|待完成|将于|争取|目标是/.test(text)) return 'planned';
+  if (/已(?:经)?(?:完成|修复|发布|解决|提交|封板|合入)|完成了|(?:修复|发布|解决|提交|封板|合入)了|(?:发布|修复|封板|测试|审查)完成|写完了|补了/.test(text)) return 'completed';
+  if (/修复|排查|推进|继续|修改|重写|核对/.test(text)) return 'progress';
   return 'discussed';
 }
 
@@ -186,6 +194,7 @@ function wrapFact(object, status, topic) {
 }
 
 function toDeclarative(sentence, topic, title) {
+  if (notAsserted(sentence)) return null;
   let value = stripBannedPhrases(stripTitle(sanitizeUserText(sentence), title));
   if (!value || isInstructionResidue(value)) return null;
   value = value
@@ -229,11 +238,11 @@ function toDeclarative(sentence, topic, title) {
 
   if (/^(这是|包括有|所以|然后|结论[:：]|嗯)/.test(value)) return null;
   if (isQuestion(value)) return null;
-  if (/封板/.test(value) && topic && topic !== '工作') {
+  if (statusFrom(sentence) === 'completed' && /封板/.test(value) && topic && topic !== '工作') {
     const fact = clipSentence(`完成了${topic}当前版本封板`);
     return isCompleteSemanticFact(fact) ? fact : null;
   }
-  if (/已发布完成|发布完成/.test(value) && topic && topic !== '工作') {
+  if (statusFrom(sentence) === 'completed' && /已发布完成|发布完成/.test(value) && topic && topic !== '工作') {
     const version = value.match(/v\d+\.\d+(?:\.\d+)?/);
     const fact = clipSentence(`完成了${topic}${version ? ` ${version[0]}` : ''}版本的正式发布`);
     return isCompleteSemanticFact(fact) ? fact : null;
@@ -272,7 +281,7 @@ function selectFacts(candidates) {
   const seen = new Set();
   const perDate = new Map();
   for (const candidate of sorted) {
-    const key = candidate.summary.replace(/\s+/g, '').slice(0, 24);
+    const key = candidate.dateKey + ':' + candidate.summary.replace(/\s+/g, '').slice(0, 24);
     if (!key || seen.has(key)) continue;
     const dateCount = perDate.get(candidate.dateKey) || 0;
     if (dateCount >= 3) continue;
@@ -310,7 +319,7 @@ function extractDailySemanticFacts(archive) {
       if (!isCompleteSemanticFact(summary)) continue;
       candidates.push({
         topic: topicFrom(`${summary} ${message.content}`, title) || topic,
-        status: statusFrom(`${sentence} ${message.content}`),
+        status: statusFrom(sentence),
         summary,
         occurredAt: message.occurredAt,
         dateKey: message.dateKey,
@@ -324,6 +333,8 @@ function extractDailySemanticFacts(archive) {
 
 module.exports = {
   extractDailySemanticFacts,
+  statusFrom,
+  splitSentences,
   isCompleteSemanticFact,
   sanitizeUserText,
 };

@@ -3,35 +3,33 @@
     <div class="day-primary">
       <div class="day-primary-head">
         <div class="day-primary-copy">
-          <div class="day-primary-kicker">{{ t('section.day', 'Day') }}</div>
-          <div class="day-primary-title">{{ t('plan.day.title', "Today\u2019s workspace") }}</div>
-          <div class="day-primary-subtitle">{{ dayPrimarySubtitle }}</div>
+          <h2 class="day-primary-title">{{ t('plan.day.title', 'Today') }}</h2>
+          <div v-if="todayPlans.length" class="day-primary-subtitle" role="status">
+            {{ t('plan.day.subtitle.active', '{done} done · {remaining} left', { done: doneCount, remaining: remainCount }) }}
+          </div>
         </div>
-        <div class="day-primary-pulse">
-          <div class="day-primary-pct">{{ pct }}%</div>
-          <div class="day-primary-pulse-label">{{ t('plan.day.pulse', 'today complete') }}</div>
+        <div class="day-tools">
+          <button
+            class="today-add" type="button" :aria-label="t('plan.add_btn', 'Add habit or task')"
+            :aria-expanded="formOpen && addAtTop" aria-controls="today-add-form" @click="openForm(true)"
+          >+</button>
+          <AiIntakeDock />
         </div>
       </div>
-
-      <div class="day-ai-block">
-        <div class="day-ai-block-label">{{ t('intake.trigger_open', 'AI 速记') }}</div>
-        <AiIntakeDock class="day-ai-dock" />
-      </div>
-
-      <div class="day-primary-status">
-        <span class="day-primary-status-chip strong">{{ t('stat.done', 'done') }} {{ doneCount }}</span>
-        <span class="day-primary-status-chip">{{ t('stat.remaining', 'remaining') }} {{ remainCount }}</span>
-        <span class="day-primary-status-copy">{{ dayStatusCopy }}</span>
-      </div>
+      <div id="today-add-target"></div>
 
       <DayScheduleAxis
         v-if="todayPlans.length"
+        :date-key="currentDate"
         :plans="todayPlans"
         :done-map="todayDoneMap"
       />
 
       <div class="plan-list">
-        <div v-if="!todayPlans.length" class="empty-state">
+        <p v-if="plans.error" role="alert" class="apf-error">
+          计划刷新失败。{{ plans.error }} <button @click="refreshPlans">重试</button>
+        </p>
+        <div v-if="!todayPlans.length && !plans.error" class="empty-state">
           <div class="empty-state-icon">○</div>
           <div class="empty-state-text">{{ t('plan.empty', 'No plans yet - add your first habit or task') }}</div>
         </div>
@@ -40,13 +38,13 @@
             <div class="plan-group-label">{{ group.label }}</div>
             <template v-for="plan in group.items" :key="plan.id">
               <!-- Edit form for this plan -->
-              <div v-if="editingId === plan.id" class="plan-edit-form">
+              <div v-if="editingId === plan.id" class="plan-edit-form" :inert="editingBusy" :aria-busy="editingBusy">
                 <div class="pef-row">
                   <input
                     class="apf-input pef-name"
                     v-model="editName"
                     :placeholder="t('plan.add_name_ph', 'Name')"
-                    @keydown.enter="saveEdit"
+                    @keydown.enter="!$event.isComposing && saveEdit()"
                     @keydown.escape="cancelEdit"
                   />
                   <div class="apf-type">
@@ -58,13 +56,14 @@
                 <textarea
                   class="apf-desc"
                   v-model="editDesc"
-                  :placeholder="t('plan.add_desc_ph', 'Description (optional)')"
+                  :placeholder="t('plan.add_desc_ph', i18n.locale === 'zh-CN' ? '描述（选填）' : 'Description (optional)')"
                   rows="2"
                 ></textarea>
                 <DurationMinutesField v-model="editDurationMinutes" />
+                <p v-if="editError" class="apf-error" role="alert">{{ editError }}</p>
                 <div class="apf-actions">
-                  <button class="apf-cancel" @click="cancelEdit">{{ t('plan.add_cancel', 'Cancel') }}</button>
-                  <button class="apf-save" @click="saveEdit">{{ t('plan.edit_save', 'Save') }}</button>
+                  <button class="apf-cancel" :disabled="editingBusy" @click="cancelEdit">{{ t('plan.add_cancel', 'Cancel') }}</button>
+                  <button class="apf-save" :disabled="editingBusy" @click="saveEdit">{{ t('plan.edit_save', i18n.locale === 'zh-CN' ? '保存' : 'Save') }}</button>
                 </div>
               </div>
               <!-- Normal plan row -->
@@ -72,28 +71,43 @@
                 v-else
                 class="plan-item"
                 :class="{ 'done-item': checks.isChecked(plan.id, todayKey()) }"
-                @click="onRowClick(plan)"
+                @keydown.esc="detailId = null"
               >
-                <div class="plan-check" :class="{ done: checks.isChecked(plan.id, todayKey()) }"></div>
-                <div class="plan-text">
-                  <div class="plan-name">{{ plan.name }}</div>
-                  <div v-if="plan.description" class="plan-desc">{{ plan.description }}</div>
-                  <div class="plan-meta">
+                <button
+                  class="plan-check-btn"
+                  :aria-label="t('plan.check', '打卡') + ' ' + plan.name"
+                  :aria-pressed="todayDoneMap[plan.id]"
+                  :disabled="busy"
+                  @click="toggleCheck(plan)"
+                >
+                  <span class="plan-check" :class="{ done: todayDoneMap[plan.id] }"></span>
+                </button>
+                <button
+                  class="plan-text" :aria-expanded="detailId === plan.id"
+                  :aria-controls="'plan-actions-' + plan.id" @click="toggleDetails(plan.id)"
+                >
+                  <span class="plan-name">{{ plan.name }}</span>
+                  <span v-if="plan.description" class="plan-desc">{{ plan.description }}</span>
+                  <span class="plan-meta">
                     {{ plan.type === 'habit' ? t('plan.type.habit', 'daily habit') : t('plan.type.todo', 'task') }}
-                  </div>
-                </div>
-                <span class="plan-tag" :class="plan.type">{{ planTypeTag(plan.type) }}</span>
+                    <template v-if="plan.durationMinutes"> · {{ plan.durationMinutes }} min</template>
+                  </span>
+                </button>
                 <span class="plan-time">{{ plan.time }}</span>
                 <button
-                  class="plan-edit-btn"
-                  :title="t('plan.edit', 'edit')"
-                  @click.stop="startEdit(plan)"
-                >✎</button>
-                <button
-                  class="plan-del"
-                  :title="t('plan.remove', 'remove')"
-                  @click.stop="plans.remove(plan.id)"
-                >×</button>
+                  class="plan-more" :aria-expanded="detailId === plan.id"
+                  :aria-controls="'plan-actions-' + plan.id"
+                  :aria-label="t('plan.more', '更多操作') + ' ' + plan.name"
+                  @click="toggleDetails(plan.id)"
+                >•••</button>
+                <div v-show="detailId === plan.id" :id="'plan-actions-' + plan.id" class="plan-actions">
+                  <button :disabled="busy || editingBusy" @click="startEdit(plan)">{{ t('plan.edit', '编辑') }}</button>
+                  <button v-if="plan.type === 'habit'" :disabled="busy" @click="stopHabit(plan)">从今天起停止</button>
+                  <button class="plan-trash" :disabled="busy" @click="moveToTrash(plan)">移入回收站</button>
+                </div>
+                <p v-if="checkErrors[plan.id]" role="alert" class="apf-error">
+                  {{ checkErrors[plan.id] }} <button @click="toggleCheck(plan, true)">重试</button>
+                </p>
               </div>
             </template>
           </template>
@@ -101,47 +115,72 @@
       </div>
 
       <div class="plan-controls">
+        <p v-if="actionError" class="apf-error" role="alert">{{ actionError }}</p>
+        <p v-if="missingHistory" class="apf-error" role="alert">
+          计划已恢复，打卡记录读取失败。 <button @click="reloadHistory">重试读取</button>
+        </p>
+        <details class="plan-archive" @toggle="toggleArchive">
+          <summary>已停止的习惯与回收站</summary>
+          <div v-for="plan in stopped" :key="plan.id">
+            <span>{{ plan.name }} · {{ plan.stoppedFrom }} 起停止</span>
+            <button :disabled="busy" @click="restore(plan, 'stopped')">撤销停止</button>
+          </div>
+          <p v-if="fetching" role="status">正在读取回收站…</p>
+          <p v-else-if="archiveError" role="alert">{{ archiveError }} <button @click="loadArchive">重试</button></p>
+          <p v-else-if="!trash.length && !stopped.length">暂无已停止或可恢复的计划。</p>
+          <template v-else>
+            <div v-for="plan in trash" :key="plan.id">
+              <span>{{ plan.name }} · {{ new Date(plan.restoreUntil).toLocaleString() }} 前可恢复</span>
+              <button :disabled="busy" @click="restore(plan, 'trash')">恢复</button>
+            </div>
+          </template>
+        </details>
         <div class="add-plan-bar">
-          <button class="add-plan-btn" @click="openForm">
+          <button class="add-plan-btn" :aria-expanded="formOpen && !addAtTop" aria-controls="today-add-form" @click="openForm(false)">
             <span class="apb-icon">+</span> {{ t('plan.add_btn', 'Add habit or task') }}
           </button>
         </div>
-        <div class="add-plan-form" :class="{ open: formOpen }">
-          <div class="apf-row">
-            <input ref="nameInput" class="apf-input" v-model="newName" :placeholder="t('plan.add_name_ph', 'Name')" @keydown.enter="submitPlan" />
-            <div class="apf-type">
-              <button class="apf-type-btn" :class="{ active: newType === 'habit' }" @click="newType = 'habit'">{{ t('plan.add_habit', 'Habit') }}</button>
-              <button class="apf-type-btn" :class="{ active: newType === 'todo' }" @click="newType = 'todo'">{{ t('plan.add_task', 'Task') }}</button>
+        <Teleport to="#today-add-target" :disabled="!addAtTop">
+          <div id="today-add-form" class="add-plan-form" :class="{ open: formOpen }" :inert="saving || !formOpen" :aria-busy="saving">
+            <div class="apf-row">
+              <input ref="nameInput" class="apf-input" v-model="newName" :placeholder="t('plan.add_name_ph', 'Name')" @keydown.enter="!$event.isComposing && submitPlan()" />
+              <div class="apf-type">
+                <button class="apf-type-btn" :class="{ active: newType === 'habit' }" @click="newType = 'habit'">{{ t('plan.add_habit', 'Habit') }}</button>
+                <button class="apf-type-btn" :class="{ active: newType === 'todo' }" @click="newType = 'todo'">{{ t('plan.add_task', 'Task') }}</button>
+              </div>
+              <input class="apf-input apf-time" v-model="newTime" placeholder="09:00" maxlength="5" />
             </div>
-            <input class="apf-input apf-time" v-model="newTime" placeholder="08:00" maxlength="5" />
+            <textarea
+              class="apf-desc"
+              v-model="newDesc"
+              :placeholder="t('plan.add_desc_ph', i18n.locale === 'zh-CN' ? '描述（选填）' : 'Description (optional)')"
+              rows="2"
+            ></textarea>
+            <DurationMinutesField v-model="newDurationMinutes" />
+            <small v-if="sameName" role="status">
+              {{ t('plan.same_name', '已存在同名计划，添加后将分别保留、独立打卡。') }}
+            </small>
+            <div class="apf-actions">
+              <button class="apf-cancel" :disabled="saving" @click="cancelForm">{{ t('plan.add_cancel', 'Cancel') }}</button>
+              <button class="apf-save" :disabled="saving" @click="submitPlan">
+                {{ saving ? t('plan.add_saving', i18n.locale === 'zh-CN' ? '保存中…' : 'Saving…') : t('plan.add_save', 'Add') }}
+              </button>
+            </div>
+            <p v-if="saveError" class="apf-error" role="alert">{{ saveError }}</p>
           </div>
-          <textarea
-            class="apf-desc"
-            v-model="newDesc"
-            :placeholder="t('plan.add_desc_ph', 'Description (optional)')"
-            rows="2"
-          ></textarea>
-          <DurationMinutesField v-model="newDurationMinutes" />
-          <div class="apf-actions">
-            <button class="apf-cancel" :disabled="saving" @click="cancelForm">{{ t('plan.add_cancel', 'Cancel') }}</button>
-            <button class="apf-save" :disabled="saving" @click="submitPlan">
-              {{ saving ? t('plan.add_saving', 'Saving…') : t('plan.add_save', 'Add') }}
-            </button>
-          </div>
-          <p v-if="saveError" class="apf-error">{{ saveError }}</p>
-        </div>
+        </Teleport>
       </div>
     </div>
 
     <aside class="day-secondary">
       <div class="day-secondary-head">
         <div class="day-secondary-copy">
-          <div class="day-secondary-kicker">{{ t('plan.insights.kicker', 'Overview & Review') }}</div>
           <div class="day-secondary-title">{{ t('plan.insights.title', 'Today') }}</div>
         </div>
         <div class="day-secondary-tabs">
           <button
             class="day-secondary-tab"
+            :aria-pressed="secondaryView === 'overview'"
             :class="{ active: secondaryView === 'overview' }"
             @click="secondaryView = 'overview'"
           >
@@ -149,6 +188,7 @@
           </button>
           <button
             class="day-secondary-tab"
+            :aria-pressed="secondaryView === 'review'"
             :class="{ active: secondaryView === 'review' }"
             @click="secondaryView = 'review'"
           >
@@ -157,67 +197,35 @@
         </div>
       </div>
 
-      <!-- Overview tab: stats + chart -->
       <div v-if="secondaryView === 'overview'" class="day-secondary-pane day-secondary-pane-overview">
         <template v-if="todayPlans.length">
-          <div class="s2-stats">
-            <div class="stat-item">
-              <span class="stat-val">{{ doneCount }}</span>
-              <span class="stat-lbl">{{ t('stat.done', 'done') }}</span>
-            </div>
-            <div class="stat-item">
-              <span class="stat-val">{{ remainCount }}</span>
-              <span class="stat-lbl">{{ t('stat.remaining', 'remaining') }}</span>
-            </div>
-            <div class="stat-item">
-              <span class="stat-val">{{ pct }}%</span>
-              <span class="stat-lbl">{{ t('stat.completion', 'complete') }}</span>
-            </div>
-            <div ref="chartEl" class="stat-chart"></div>
+          <label class="overview-progress">
+            <progress :value="doneCount" :max="todayPlans.length" :aria-label="t('plan.day.pulse', 'Today complete')" />
+            {{ pct }}%
+          </label>
+          <div v-if="nextPlan" class="next-plan">
+            <span>{{ t('plan.next', i18n.locale === 'zh-CN' ? '下一项' : 'Up next') }} · {{ nextPlan.time }}</span>
+            <strong>{{ nextPlan.name }}</strong>
           </div>
+          <p v-else>{{ t('plan.day.status.complete', 'All done today.') }}</p>
         </template>
         <div v-else class="day-secondary-empty">
           {{ t('plan.insights.empty', 'Create your first plan to unlock trend and review panels.') }}
         </div>
       </div>
 
-      <!-- Review tab: manual diary -->
-      <div v-if="secondaryView === 'review'" class="day-secondary-pane day-secondary-pane-review">
-        <div class="review-date-label">{{ reviewDateLabel }}</div>
-        <textarea
-          class="review-textarea"
-          v-model="reviewText"
-          :placeholder="t('review.placeholder', '记录今日复盘、思考或感想...')"
-          @input="onReviewInput"
-        ></textarea>
-        <div class="review-save-row">
-          <span class="review-manual-hint">{{ t('review.hint', '手写记录，自动保存') }}</span>
-          <span
-            class="review-save-hint"
-            :class="{
-              saved: saveStatus === 'saved',
-              saving: saveStatus === 'saving',
-              error: saveStatus === 'error',
-            }"
-            @click="onSaveHintClick"
-          >
-            {{ saveStatusLabel }}
-          </span>
-        </div>
-      </div>
+      <DailyReviewEditor ref="diary" :active="secondaryView === 'review'" :day="currentDate" />
     </aside>
   </section>
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import * as echarts from 'echarts'
-import { isPlanVisibleOnDate, sortPlansByTime, dedupeHabitPlans, toDateKey } from '@plainlist/shared'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { createPlanSchema, isPlanVisibleOnDate, normalizePlanName, sortPlansByTime, toDateKey } from '@plainlist/shared'
+import { usePlanActions } from '@/features/plans/model/usePlanActions'
 import { usePlansStore } from '@/features/plans/model/usePlansStore'
 import { useChecksStore } from '@/features/checks/model/useChecksStore'
-import { useAuthStore } from '@/features/auth/model/useAuthStore'
-import { useReviewsStore } from '@/features/reviews/model/useReviewsStore'
-import { createDailyReviewSession } from '@/features/reviews/model/dailyReviewSession'
+import DailyReviewEditor from '@/components/reviews/DailyReviewEditor.vue'
 import { getAppDayClock } from '@/shared/clock/localDayClock'
 import { useI18nStore } from '@/shared/i18n/useI18nStore'
 import DayScheduleAxis from '@/components/plans/DayScheduleAxis.vue'
@@ -226,25 +234,19 @@ import AiIntakeDock from '@/views/sections/AiIntakeDock.vue'
 
 const plans = usePlansStore()
 const checks = useChecksStore()
-const auth = useAuthStore()
-const reviews = useReviewsStore()
 const i18n = useI18nStore()
 function t(key, fallback, params) { return i18n.t(key, fallback, params) }
 
-const MONTHS_DEFAULT = ['January','February','March','April','May','June','July','August','September','October','November','December']
 const secondaryView = ref('overview')
 
 const currentDate = ref(toDateKey(new Date()))
-const editingDate = ref(currentDate.value)
 
 function todayKey() {
   return currentDate.value
 }
 
 const todayPlans = computed(() =>
-  dedupeHabitPlans(
-    sortPlansByTime(plans.plans.filter((plan) => isPlanVisibleOnDate(plan, todayKey()))),
-  ),
+  sortPlansByTime(plans.plans.filter((plan) => isPlanVisibleOnDate(plan, todayKey()))),
 )
 
 const todayDoneMap = computed(() => {
@@ -256,7 +258,6 @@ const todayDoneMap = computed(() => {
   return map
 })
 
-const monthNames = computed(() => i18n.L('MONTHS', MONTHS_DEFAULT))
 
 const GROUPS = [
   { key: 'group.morning_early', fallback: 'Morning · before 9:00', test: (hour) => hour < 9 },
@@ -283,20 +284,35 @@ const groupedPlans = computed(() => {
   return result
 })
 
-function onRowClick(plan) {
-  checks.toggle(plan.id, todayKey())
+const {
+  detailId, checkErrors, toggleCheck, toggleDetails,
+  stopped, trash, archiveError, fetching, loadArchive, toggleArchive, busy,
+  actionError, stopHabit, moveToTrash, restore, missingHistory, reloadHistory,
+} = usePlanActions(currentDate)
+
+async function refreshPlans() {
+  try { await plans.fetch() } catch { /* The store exposes the failure. */ }
 }
 
-function planTypeTag(type) {
-  return type === 'habit'
-    ? t('plan.type_tag.habit', 'habit')
-    : t('plan.type_tag.todo', 'task')
+function validatePlan(name, type, time, description, durationMinutes) {
+  const result = createPlanSchema.safeParse({ name, type, time, description, durationMinutes })
+  if (result.success) return ''
+  switch (result.error.issues[0].path[0]) {
+    case 'name': return t('plan.invalid_name', '请输入 1 至 200 字的名称。')
+    case 'description': return t('plan.invalid_description', '描述不能超过 1000 字。')
+    case 'durationMinutes': return t('plan.invalid_duration', '时长应为 1 至 1440 的整数，或留空。')
+    default: return t('plan.invalid_time', '请输入有效时间，例如 09:00。')
+  }
 }
 
 // ─── Add form ────────────────────────────────────────────────────────────────
 const formOpen = ref(false)
+const addAtTop = ref(false)
 const newName = ref('')
 const newType = ref('habit')
+const sameName = computed(() => Boolean(newName.value.trim()) && todayPlans.value.some(
+  plan => plan.type === newType.value && normalizePlanName(plan.name) === normalizePlanName(newName.value),
+))
 const newTime = ref('')
 const newDesc = ref('')
 const newDurationMinutes = ref(null)
@@ -304,10 +320,13 @@ const nameInput = ref(null)
 const saving = ref(false)
 const saveError = ref('')
 
-function openForm() {
+function openForm(atTop) {
+  addAtTop.value = atTop
   formOpen.value = true
-  saveError.value = ''
-  nextTick(() => nameInput.value?.focus())
+  nextTick(() => {
+    nameInput.value?.focus({ preventScroll: true })
+    nameInput.value?.scrollIntoView({ block: 'nearest' })
+  })
 }
 
 function cancelForm() {
@@ -323,12 +342,19 @@ function cancelForm() {
 async function submitPlan() {
   const name = newName.value.trim()
   const time = newTime.value.trim() || '09:00'
-  if (!name) {
+  if (saving.value) return
+  saveError.value = validatePlan(name, newType.value, time, newDesc.value, newDurationMinutes.value)
+  if (saveError.value) {
+    if (!name) nameInput.value?.focus()
+    return
+  }
+  if (sameName.value && !window.confirm(t(
+    'plan.confirm_same_name',
+    '今天已有同名计划。确定另建一项并分别打卡吗？原计划和打卡记录将保留。取消可返回修改，或直接沿用原计划。',
+  ))) {
     nameInput.value?.focus()
     return
   }
-  if (!/^\d{2}:\d{2}$/.test(time)) return
-  if (saving.value) return
   saving.value = true
   saveError.value = ''
   try {
@@ -336,7 +362,7 @@ async function submitPlan() {
       name,
       newType.value,
       time,
-      undefined,
+      newType.value === 'todo' ? toDateKey(new Date()) : undefined,
       newDesc.value.trim() || undefined,
       newDurationMinutes.value,
     )
@@ -364,8 +390,12 @@ const editType = ref('habit')
 const editTime = ref('')
 const editDesc = ref('')
 const editDurationMinutes = ref(null)
+const editError = ref('')
+const editingBusy = ref(false)
 
 function startEdit(plan) {
+  if (editingBusy.value) return
+  editError.value = ''
   editingId.value = plan.id
   editName.value = plan.name
   editType.value = plan.type
@@ -375,216 +405,157 @@ function startEdit(plan) {
 }
 
 function cancelEdit() {
+  if (editingBusy.value) return
   editingId.value = null
 }
 
 async function saveEdit() {
+  if (editingBusy.value) return
   const name = editName.value.trim()
   const time = editTime.value.trim()
-  if (!name || !/^\d{2}:\d{2}$/.test(time)) return
-  await plans.update(editingId.value, {
-    name,
-    description: editDesc.value.trim() || null,
-    type: editType.value,
-    time,
-    durationMinutes: editDurationMinutes.value,
-  })
-  editingId.value = null
+  editError.value = validatePlan(name, editType.value, time, editDesc.value, editDurationMinutes.value)
+  if (editError.value) return
+  editingBusy.value = true
+  try {
+    await plans.update(editingId.value, {
+      name,
+      description: editDesc.value.trim() || null,
+      type: editType.value,
+      time,
+      durationMinutes: editDurationMinutes.value,
+    })
+    editingId.value = null
+  } catch (error) {
+    editError.value = error instanceof Error ? error.message : t('plan.edit_failed', '保存失败，请稍后重试。')
+  } finally {
+    editingBusy.value = false
+  }
 }
 
 // ─── Stats ───────────────────────────────────────────────────────────────────
 const doneCount = computed(() => todayPlans.value.filter((plan) => checks.isChecked(plan.id, todayKey())).length)
 const remainCount = computed(() => todayPlans.value.length - doneCount.value)
 const pct = computed(() => todayPlans.value.length ? Math.round(doneCount.value / todayPlans.value.length * 100) : 0)
-const dayPrimarySubtitle = computed(() => {
-  if (!todayPlans.value.length) {
-    return t('plan.day.subtitle.empty', 'Start with one habit or task, then let deeper review grow around real execution.')
-  }
+const nextPlan = computed(() => todayPlans.value.find(plan => !todayDoneMap.value[plan.id]))
 
-  if (remainCount.value <= 0) {
-    return t('plan.day.subtitle.complete', 'Today is cleared. Use the side panel to review what made the streak hold.')
-  }
+const diary = ref(null)
+defineExpose({ finishEditing: () => diary.value?.finishEditing() })
 
-  return t('plan.day.subtitle.active', '{done} done · {remaining} left. Finish the list first, then open the review lane.', {
-    done: doneCount.value,
-    remaining: remainCount.value,
-  })
-})
-const dayStatusCopy = computed(() => {
-  if (!todayPlans.value.length) {
-    return t('plan.day.status.empty', 'Add the first plan to unlock tracking, review, and trend panels.')
-  }
-
-  if (pct.value === 100) {
-    return t('plan.day.status.complete', 'Everything on today\'s list is closed out.')
-  }
-
-  if (pct.value >= 60) {
-    return t('plan.day.status.steady', 'Momentum is decent. Keep the next unchecked item in the same time slot.')
-  }
-
-  return t('plan.day.status.recover', 'Execution is still lagging. Clear the weakest item before opening longer-horizon review.')
-})
-
-// ─── Chart ───────────────────────────────────────────────────────────────────
-const chartEl = ref(null)
-let chartInst = null
-
-function resizeChart() {
-  chartInst?.resize()
-}
-
-function renderChart() {
-  if (!chartEl.value) return
-  if (!chartInst) chartInst = echarts.init(chartEl.value, null, { renderer: 'svg' })
-  const styles = getComputedStyle(document.documentElement)
-  const dark = styles.getPropertyValue('--dark').trim() || '#111111'
-  const faint = styles.getPropertyValue('--faint').trim() || '#E4E4E4'
-  const done = doneCount.value
-  const remain = remainCount.value
-  const total = done + remain || 1
-  chartInst.setOption({
-    backgroundColor: 'transparent',
-    animation: false,
-    grid: { top: 10, bottom: 10, left: 10, right: 10 },
-    xAxis: { type: 'value', max: total, show: false },
-    yAxis: { type: 'category', show: false, data: [''] },
-    series: [
-      {
-        name: 'Done',
-        type: 'bar',
-        stack: 't',
-        data: [done],
-        itemStyle: { color: dark, borderRadius: remain === 0 ? [8, 8, 8, 8] : [8, 0, 0, 8] },
-        barWidth: 16,
-      },
-      {
-        name: 'Remain',
-        type: 'bar',
-        stack: 't',
-        data: [remain],
-        itemStyle: { color: faint, borderRadius: [0, 8, 8, 0] },
-        barWidth: 16,
-      },
-    ],
-  })
-}
-
-watch([doneCount, remainCount], () => renderChart())
-watch(secondaryView, (view) => {
-  if (view === 'overview') {
-    nextTick(() => {
-      renderChart()
-      resizeChart()
-    })
-  }
-  if (view === 'review') {
-    loadReview()
-  } else {
-    void reviewSession.flush()
-  }
-})
-
-// ─── Daily review ─────────────────────────────────────────────────────────────
-const reviewText = ref('')
-const saveStatus = ref('idle')
-let savedHintTimer = null
 const clock = getAppDayClock()
-const reviewSession = createDailyReviewSession({
-  now: () => new Date(),
-  persist: (dateKey, content) => reviews.persist(dateKey, content),
-  load: async (dateKey) => {
-    await reviews.fetchRange(dateKey, dateKey)
-    return reviews.getReview(dateKey)
-  },
-})
-
-const saveStatusLabel = computed(() => {
-  if (saveStatus.value === 'saving') return t('review.saving', '保存中…')
-  if (saveStatus.value === 'saved') return t('review.saved', '已保存')
-  if (saveStatus.value === 'error') return t('review.save_failed', '保存失败，重试')
-  return ''
-})
-
-const reviewDateLabel = computed(() => {
-  const [year, month, day] = editingDate.value.split('-').map(Number)
-  return i18n.locale === 'zh-CN'
-    ? `${year}年${month}月${day}日`
-    : `${monthNames.value[month - 1]} ${day}, ${year}`
-})
-
-function syncReviewView() {
-  currentDate.value = reviewSession.getCurrentDate()
-  editingDate.value = reviewSession.getEditingDate()
-  reviewText.value = reviewSession.getText()
-  saveStatus.value = reviewSession.getStatus()
-}
-
-function loadReview() {
-  if (reviewSession.isDirty()) return
-  reviewText.value = reviews.getReview(editingDate.value)
-}
-
-function onReviewInput() {
-  reviewSession.noteInput(reviewText.value)
-  saveStatus.value = reviewSession.getStatus()
-}
-
-function onSaveHintClick() {
-  if (saveStatus.value === 'error') {
-    void reviewSession.flush()
-  }
-}
-
-function onBackground() {
-  void reviewSession.flush()
-}
-
-async function onDayChanged() {
-  await reviewSession.applyNow()
-  syncReviewView()
-}
-
 let unsubClock = () => {}
-let unsubSession = () => {}
-let unsubStatus = () => {}
-
 onMounted(() => {
   clock.start()
-  unsubClock = clock.subscribe(() => { void onDayChanged() })
-  unsubSession = reviewSession.onChange(syncReviewView)
-  unsubStatus = reviewSession.onStatus((dateKey, status) => {
-    if (dateKey === reviewSession.getEditingDate()) {
-      saveStatus.value = status
-      if (status === 'saved') {
-        clearTimeout(savedHintTimer)
-        savedHintTimer = setTimeout(() => {
-          if (saveStatus.value === 'saved') saveStatus.value = 'idle'
-        }, 2000)
-      }
-    }
-  })
-  window.addEventListener('plainlist:background', onBackground)
-  reviews.fetchRange(todayKey(), todayKey()).then(() => {
-    reviewSession.attach(todayKey(), reviews.getReview(todayKey()))
-    syncReviewView()
-  })
-  nextTick(() => {
-    renderChart()
-    resizeChart()
-  })
-  window.addEventListener('resize', resizeChart)
+  currentDate.value = clock.currentKey()
+  unsubClock = clock.subscribe(day => { currentDate.value = day })
 })
-
-onUnmounted(() => {
-  window.removeEventListener('resize', resizeChart)
-  window.removeEventListener('plainlist:background', onBackground)
-  unsubClock()
-  unsubSession()
-  unsubStatus()
-  chartInst?.dispose()
-  chartInst = null
-  clearTimeout(savedHintTimer)
-  void reviewSession.flush().finally(() => reviewSession.dispose())
-})
+onUnmounted(() => unsubClock())
 </script>
+
+<style scoped>
+.day-primary, .day-secondary { min-width: 0; }
+.day-primary-head { flex-flow: row wrap; align-items: center; gap: 8px; padding: 14px 18px; }
+.day-primary-subtitle { min-width: 0; }
+.day-primary-title { margin: 0; scroll-margin-top: var(--pl-header-height, 56px); }
+.day-tools { display: flex; gap: 8px; align-items: center; }
+.today-add {
+  width: 44px;
+  min-height: 44px;
+  padding: 0;
+  cursor: pointer;
+  border-radius: 10px;
+  font-size: 24px;
+  border: 0;
+  color: var(--bg);
+  background: var(--dark);
+}
+#today-add-target { display: contents; }
+#today-add-target .add-plan-form { margin: 0; }
+.plan-list { min-height: 0; }
+.day-secondary { top: calc(var(--pl-header-height, 56px) + 12px); }
+.overview-progress {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font: 14px var(--mono);
+}
+progress {
+  flex: 1;
+  min-width: 0;
+  height: 12px;
+  appearance: none;
+  border: none;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--faint);
+  accent-color: var(--dark);
+}
+progress::-webkit-progress-bar { background: var(--faint); }
+progress::-webkit-progress-value { background: var(--dark); }
+progress::-moz-progress-bar { background: var(--dark); }
+.next-plan { display: flex; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
+.next-plan span { font-size: 12px; color: var(--mid); }
+.plan-controls, .plan-item, input, textarea, button {
+  scroll-margin-top: calc(var(--pl-header-height, 56px) + 12px);
+  scroll-margin-bottom: calc(var(--pl-keyboard-inset, 0px) + var(--safe-bottom, 0px) + 16px);
+}
+@media (max-width: 768px), (pointer: coarse) {
+  .day-primary { gap: 12px; }
+  .day-primary-head { padding: 12px; }
+  .day-primary-title { font-size: 18px; }
+  .day-primary-copy { gap: 3px; }
+  .day-secondary { position: static; }
+  .day-secondary-tab, .apf-type-btn, .apf-save, .apf-cancel, .apf-input, .add-plan-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .apf-input, .apf-desc { font-size: 16px; }
+  .plan-list { padding-inline: 8px; }
+}
+
+.plan-item {
+  grid-template-columns: 44px minmax(0, 1fr) auto 44px;
+  gap: 4px 8px;
+  padding: 6px 0;
+  align-items: center;
+  cursor: default;
+}
+.plan-item button, .plan-archive button, .apf-error button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+.plan-check-btn, .plan-more {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+}
+.plan-text, .plan-time { grid-column: auto; }
+.plan-text { text-align: left; min-height: 44px; }
+.plan-text span { display: block; }
+.plan-text[aria-expanded="true"] span { white-space: pre-wrap; overflow-wrap: anywhere; }
+.plan-actions, .plan-item .apf-error { grid-column: 1 / -1; }
+.plan-actions, .plan-archive > div { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.plan-actions { justify-content: flex-end; }
+.plan-actions button, .plan-archive button, .apf-error button {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: 6px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.plan-actions .plan-trash { color: #b43d30; }
+.plan-archive { font-size: 12px; color: var(--mid); margin-block: 8px; overflow-wrap: anywhere; }
+.plan-archive summary { cursor: pointer; padding-block: 12px; }
+.plan-archive > div { justify-content: space-between; }
+.plan-archive > div + div { border-top: 1px solid var(--faint); }
+.plan-archive span { flex: 1; }
+@media (max-width: 600px) {
+  .plan-item { grid-template-columns: 44px minmax(0, 1fr) auto 44px; gap: 4px; }
+}
+
+</style>

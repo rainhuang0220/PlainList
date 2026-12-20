@@ -12,6 +12,7 @@ import { DEFAULT_THEME_VARS } from '@plainlist/shared';
 import { defineStore } from 'pinia';
 import { computed, reactive, ref } from 'vue';
 import { useApi } from '@/shared/api/useApi';
+import { controlFish, desktopWidgets } from './fishTime';
 import { resolveApiOrigin } from '@/shared/api/apiRouting';
 
 declare const __API_BASE_URL__: string;
@@ -27,6 +28,16 @@ export const useMarketplaceStore = defineStore('marketplace', () => {
   const myPlugins = ref<UserPluginRecord[]>([]);
   const loading = ref(false);
   const error = ref<string | null>(null);
+  const detailLoading = ref(false);
+  const detailError = ref<string | null>(null);
+  const pluginsLoading = ref(false);
+  const stoppingFish = ref(false);
+  const pluginsError = ref<string | null>(null);
+  let searchRequest = 0;
+  let detailRequest = 0;
+  let pluginsRequest = 0;
+  let manifestRequest = 0;
+  let session = 0;
 
   // --- Theme state (migrated from old usePluginsStore) ---
   const themeVars = reactive<ThemeVars>({ ...DEFAULT_THEME_VARS });
@@ -44,7 +55,8 @@ export const useMarketplaceStore = defineStore('marketplace', () => {
 
   const installedWidgets = computed(() =>
     availableManifests.value.filter(
-      (p) => p.category === 'widget' && enabledIds.value.has(p.id),
+      (p) => p.category === 'widget' && enabledIds.value.has(p.id)
+        && !(stoppingFish.value && p.id === 'fishtime'),
     ),
   );
 
@@ -127,36 +139,39 @@ export const useMarketplaceStore = defineStore('marketplace', () => {
   }
 
   async function loadActiveTheme() {
+    const owner = session;
     try {
       const { themeId } = await get<{ themeId: string }>('/marketplace/active-theme');
+      if (owner !== session) return;
+      if (previewing.value) return;
       activeThemeId.value = themeId;
+      if (themeId === 'default') {
+        applyVars(DEFAULT_THEME_VARS);
+        return;
+      }
       const manifest = await get<PluginVersionManifest>('/marketplace/detail/theme-pack/manifest').catch(() => null);
+      if (owner !== session || previewing.value) return;
       const theme = manifest?.themes?.find((t: ThemeDefinition) => t.id === themeId);
       applyVars(theme?.vars ?? DEFAULT_THEME_VARS);
     } catch {
+      if (owner !== session) return;
       activeThemeId.value = 'default';
       applyVars(DEFAULT_THEME_VARS);
     }
   }
 
   async function saveTheme(themeId: string) {
+    const owner = session;
     await post<{ ok: true }>('/marketplace/active-theme', { themeId });
+    if (owner !== session) return;
     const manifest = await get<PluginVersionManifest>('/marketplace/detail/theme-pack/manifest').catch(() => null);
+    if (owner !== session) return;
     const theme = manifest?.themes?.find((t: ThemeDefinition) => t.id === themeId);
     applyVars(theme?.vars ?? DEFAULT_THEME_VARS);
     activeThemeId.value = themeId;
     savedVars = null;
     previewing.value = false;
     previewingThemeId.value = null;
-  }
-
-  async function ensureThemePack() {
-    if (!isInstalled('theme-pack')) {
-      await install('theme-pack');
-    }
-    if (!isEnabled('theme-pack')) {
-      await toggle('theme-pack', true);
-    }
   }
 
   async function listThemePackThemes(): Promise<ThemeDefinition[]> {
@@ -171,6 +186,7 @@ export const useMarketplaceStore = defineStore('marketplace', () => {
     sortBy?: 'downloads' | 'newest' | 'updated';
     page?: number;
   } = {}) {
+    const request = ++searchRequest;
     loading.value = true;
     error.value = null;
     try {
@@ -181,106 +197,170 @@ export const useMarketplaceStore = defineStore('marketplace', () => {
       if (params.page) query.set('page', String(params.page));
 
       const qs = query.toString();
-      searchResult.value = await get<MarketplaceSearchResult>(`/marketplace/search${qs ? `?${qs}` : ''}`);
+      const result = await get<MarketplaceSearchResult>(`/marketplace/search${qs ? `?${qs}` : ''}`);
+      if (request === searchRequest) searchResult.value = result;
     } catch (e) {
-      error.value = e instanceof Error ? e.message : 'search failed';
+      if (request === searchRequest) error.value = e instanceof Error ? e.message : 'search failed';
     } finally {
-      loading.value = false;
+      if (request === searchRequest) loading.value = false;
     }
   }
 
+  function clearDetail() {
+    detailRequest++;
+    detailLoading.value = false;
+    detailError.value = null;
+    currentDetail.value = null;
+    currentVersions.value = [];
+    currentManifest.value = null;
+  }
+
   async function loadDetail(pluginId: string) {
-    loading.value = true;
-    error.value = null;
+    clearDetail();
+    const request = detailRequest;
+    const path = `/marketplace/detail/${encodeURIComponent(pluginId)}`;
+    detailLoading.value = true;
     try {
       const [detail, versions, manifest] = await Promise.all([
-        get<PluginRegistryEntry>(`/marketplace/detail/${pluginId}`),
-        get<PluginVersionEntry[]>(`/marketplace/detail/${pluginId}/versions`),
-        get<PluginVersionManifest>(`/marketplace/detail/${pluginId}/manifest`),
+        get<PluginRegistryEntry>(path),
+        get<PluginVersionEntry[]>(`${path}/versions`),
+        get<PluginVersionManifest>(`${path}/manifest`),
       ]);
+      if (request !== detailRequest) return;
+      if (detail.id !== pluginId || versions.some(version => version.pluginId !== pluginId)) {
+        throw new Error('Plugin metadata does not match selection');
+      }
       currentDetail.value = detail;
       currentVersions.value = versions;
       currentManifest.value = manifest;
     } catch (e) {
-      error.value = e instanceof Error ? e.message : 'load failed';
+      if (request === detailRequest) detailError.value = e instanceof Error ? e.message : 'load failed';
     } finally {
-      loading.value = false;
+      if (request === detailRequest) detailLoading.value = false;
     }
   }
 
   async function loadMyPlugins() {
+    const request = ++pluginsRequest;
+    pluginsLoading.value = true;
+    pluginsError.value = null;
     try {
-      myPlugins.value = await get<UserPluginRecord[]>('/marketplace/my-plugins');
-    } catch {
-      myPlugins.value = [];
+      const result = await get<UserPluginRecord[]>('/marketplace/my-plugins');
+      if (request === pluginsRequest) myPlugins.value = result;
+    } catch (e) {
+      if (request === pluginsRequest) pluginsError.value = e instanceof Error ? e.message : 'load failed';
+    } finally {
+      if (request === pluginsRequest) pluginsLoading.value = false;
     }
   }
 
-  async function loadAvailableManifests() {
+  // An individual retry supersedes that widget only. A full refresh replaces
+  // the entries, so late responses can no longer affect the active account.
+  const manifestAttempts = new WeakMap<object, symbol>();
+  async function fetchWidgetManifest(entry: { id: string; widgetUrl?: string }) {
+    const attempt = Symbol();
+    manifestAttempts.set(entry, attempt);
     try {
-      const result = await get<MarketplaceSearchResult>('/marketplace/search?pageSize=50');
-      availableManifests.value = result.plugins.map((p) => ({
-        id: p.id,
-        name: p.name,
-        category: p.category,
-      }));
-
-      // Resolve the iframe URL for each widget plugin.
-      //
-      // Preferred: the manifest's own `widgetUrl` (e.g. http://127.0.0.1:8800).
-      // Widgets are started as sidecar processes by the API and listen on a
-      // local port. The web frontend lives on the same machine, so the iframe
-      // can hit the local port directly. This works in both dev (Vite) and
-      // production (Nginx-served) as long as the API and widget are on the
-      // same host.
-      //
-      // Fallback: rewrite to the reverse-proxied public path
-      // `/widget/<id>/`. We only do this if the manifest's `widgetUrl`
-      // explicitly asks for a proxied path (e.g. it starts with `/widget/`)
-      // — that lets multi-host deployments opt in without breaking the
-      // default same-host case.
-      for (const p of result.plugins.filter((pl) => pl.category === 'widget')) {
-        try {
-          const m = await get<PluginVersionManifest>(`/marketplace/detail/${p.id}/manifest`);
-          const entry = availableManifests.value.find((e) => e.id === p.id);
-          if (!entry) continue;
-          if (m.widgetUrl) {
-            entry.widgetUrl = resolveWidgetUrl(p.id, m.widgetUrl);
-          }
-        } catch {
-          // skip
-        }
-      }
+      const path = '/marketplace/detail/' + encodeURIComponent(entry.id) + '/manifest';
+      const manifest = await get<PluginVersionManifest>(path);
+      if (manifestAttempts.get(entry) !== attempt) return;
+      entry.widgetUrl = manifest.widgetUrl ? resolveWidgetUrl(entry.id, manifest.widgetUrl) : undefined;
     } catch {
-      availableManifests.value = [];
+      if (manifestAttempts.get(entry) === attempt) entry.widgetUrl = undefined;
     }
+  }
+
+  async function loadAvailableManifests(onlyId?: string) {
+    if (onlyId) {
+      if (!enabledIds.value.has(onlyId)) return;
+      const current = availableManifests.value.find(entry => entry.id === onlyId);
+      if (current) return fetchWidgetManifest(current);
+    }
+    const request = ++manifestRequest;
+    const enabled = myPlugins.value.filter(p => p.enabled && p.pluginId !== 'theme-pack');
+    if (!enabled.length) { availableManifests.value = []; return; }
+    // Current APIs include metadata with subscriptions. Older ones only
+    // expose it in the registry. Never fetch a disabled plugin's manifest.
+    let registry: MarketplaceSearchResult['plugins'] = [];
+    if (enabled.some(p => !p.category)) {
+      const legacy = await get<MarketplaceSearchResult>('/marketplace/search?pageSize=50').catch(() => null);
+      if (request !== manifestRequest) return;
+      registry = legacy?.plugins ?? [];
+    }
+    const previous = availableManifests.value;
+    availableManifests.value = enabled.flatMap(p => {
+      const id = p.pluginId;
+      const info = registry.find(item => item.id === id);
+      const old = previous.find(item => item.id === id);
+      const category = p.category ?? info?.category ?? old?.category;
+      if (category !== 'widget') return [];
+      return [{ id, name: p.name || info?.name || old?.name || id, category, widgetUrl: old?.widgetUrl }];
+    });
+    await Promise.all(availableManifests.value.map(fetchWidgetManifest));
   }
 
   async function install(pluginId: string) {
+    const owner = session;
     await post('/marketplace/my-plugins/install', { pluginId });
-    await Promise.all([loadMyPlugins(), loadAvailableManifests()]);
-  }
-
-  async function uninstall(pluginId: string) {
-    await del(`/marketplace/my-plugins/${pluginId}`);
+    if (owner !== session) return;
     await loadMyPlugins();
+    if (owner === session && !pluginsError.value) await loadAvailableManifests();
   }
 
-  async function toggle(pluginId: string, enabled: boolean) {
-    await post(`/marketplace/my-plugins/${pluginId}/toggle`, { enabled });
-    await Promise.all([loadMyPlugins(), loadAvailableManifests()]);
+  async function changeSubscription(pluginId: string, action: 'uninstall' | 'enable' | 'disable') {
+    const owner = session;
+    const stopLocal = pluginId === 'fishtime' && action !== 'enable'
+      && typeof window !== 'undefined' && Boolean(desktopWidgets()?.fishTime);
+    if (pluginId === 'fishtime' && stoppingFish.value) throw new Error('FishTime is stopping');
+    try {
+      // Stop before removing the only controls for local sampling. Prevent a
+      // second start while the subscription change is still in flight.
+      if (stopLocal) {
+        stoppingFish.value = true;
+        await controlFish('stop');
+        if (owner !== session) return;
+      }
+      if (action === 'uninstall') {
+        await del(`/marketplace/my-plugins/${pluginId}`);
+      } else {
+        await post(`/marketplace/my-plugins/${pluginId}/toggle`, { enabled: action === 'enable' });
+      }
+      if (owner !== session) return;
+      await loadMyPlugins();
+      if (owner === session && !pluginsError.value && action === 'enable') await loadAvailableManifests(pluginId);
+    } finally {
+      if (stopLocal && owner === session) stoppingFish.value = false;
+    }
+  }
+
+  function uninstall(pluginId: string) {
+    return changeSubscription(pluginId, 'uninstall');
+  }
+
+  function toggle(pluginId: string, enabled: boolean) {
+    return changeSubscription(pluginId, enabled ? 'enable' : 'disable');
   }
 
   async function updateSettings(pluginId: string, settings: Record<string, unknown>) {
+    const owner = session;
     await post(`/marketplace/my-plugins/${pluginId}/settings`, { settings });
+    if (owner !== session) return;
     await loadMyPlugins();
   }
 
   function clear() {
+    session++;
+    stoppingFish.value = false;
+    searchRequest++;
+    pluginsRequest++;
+    manifestRequest++;
+    clearDetail();
+    loading.value = false;
+    pluginsLoading.value = false;
+    pluginsError.value = null;
+    activeThemeId.value = 'default';
+    previewingThemeId.value = null;
     searchResult.value = { plugins: [], total: 0, page: 1, pageSize: 20 };
-    currentDetail.value = null;
-    currentVersions.value = [];
-    currentManifest.value = null;
     myPlugins.value = [];
     availableManifests.value = [];
     error.value = null;
@@ -292,6 +372,11 @@ export const useMarketplaceStore = defineStore('marketplace', () => {
   return {
     // Marketplace browsing
     searchResult,
+    detailLoading,
+    detailError,
+    pluginsLoading,
+    pluginsError,
+    clearDetail,
     currentDetail,
     currentVersions,
     currentManifest,
@@ -321,7 +406,6 @@ export const useMarketplaceStore = defineStore('marketplace', () => {
     revertTheme,
     loadActiveTheme,
     saveTheme,
-    ensureThemePack,
     listThemePackThemes,
     // Widgets
     availableManifests,

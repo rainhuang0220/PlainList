@@ -9,7 +9,8 @@
       <div
         class="day-task-menu"
         :style="menuStyle"
-        role="menu"
+        :role="panel === 'actions' ? 'menu' : 'dialog'"
+        :aria-label="t('calendar.more', '更多操作')"
         @click.stop
         @contextmenu.prevent
       >
@@ -17,7 +18,7 @@
           <button
             type="button"
             class="day-task-menu-item"
-            role="menuitem"
+            role="menuitem" data-initial-focus
             @click="emitToggle"
           >
             {{ toggleLabel }}
@@ -43,13 +44,23 @@
               type="button"
               class="day-task-menu-preset"
               :class="{ active: Number(minutesInput) === preset }"
-              @click="minutesInput = String(preset)"
+              @click="minutesInput = String(preset); minutesInvalid = false"
             >
               {{ preset }}
             </button>
           </div>
+          <p id="calendar-minutes-hint" class="day-task-menu-hint">
+            {{ t('calendar.minutes_marks_done', '保存实际时长会同时标记任务完成。') }}
+          </p>
+          <p v-if="minutesInvalid" role="alert" class="day-task-menu-hint">
+            {{ t('calendar.minutes_invalid', '请输入 1 到 1440 之间的整数。') }}
+          </p>
           <input
             ref="minutesInputEl"
+            :aria-label="t('calendar.makeup.minutes_label', '实际时长（分钟）')"
+            aria-describedby="calendar-minutes-hint"
+            :aria-invalid="minutesInvalid"
+            @input="minutesInvalid = false"
             v-model="minutesInput"
             class="day-task-menu-input"
             type="number"
@@ -75,6 +86,7 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { useDialogLayer } from '@/shared/ui/useDialogLayer'
 import { useI18nStore } from '@/shared/i18n/useI18nStore'
 
 const PRESETS = [15, 30, 60, 120]
@@ -96,6 +108,8 @@ const i18n = useI18nStore()
 const panel = ref('actions')
 const minutesInput = ref('')
 const minutesInputEl = ref(null)
+const minutesInvalid = ref(false)
+useDialogLayer(() => props.open, '.day-task-menu', close)
 /** Bump when visualViewport changes so keyboard open still keeps the panel visible. */
 const viewportTick = ref(0)
 let viewportBound = false
@@ -166,6 +180,7 @@ const menuStyle = computed(() => {
     return {
       left: `${left}px`,
       top: `${top}px`,
+      maxHeight: `${Math.max(100, box.height - 42)}px`,
       width: `${width}px`,
     }
   }
@@ -174,7 +189,8 @@ const menuStyle = computed(() => {
   const top = Math.min(Math.max(box.offsetTop + 12, props.y), box.offsetTop + box.height - 200)
   return {
     left: `${left}px`,
-    top: `${top}px`,
+    top: `${Math.max(box.offsetTop + 12, top)}px`,
+    maxHeight: `${Math.max(100, box.offsetTop + box.height - top - 12)}px`,
     width: `${width}px`,
   }
 })
@@ -196,6 +212,7 @@ function emitToggle() {
 
 function openMinutesPanel() {
   panel.value = 'minutes'
+  minutesInvalid.value = false
   minutesInput.value = props.defaultMinutes != null ? String(props.defaultMinutes) : ''
   if (isCompactPointer()) {
     bindViewport()
@@ -205,8 +222,11 @@ function openMinutesPanel() {
 }
 
 function confirmMinutes() {
-  const parsed = Number.parseInt(String(minutesInput.value).trim(), 10)
-  if (!Number.isFinite(parsed) || parsed < 1 || parsed > MAX_MINUTES) return
+  const parsed = Number(minutesInput.value)
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > MAX_MINUTES) {
+    minutesInvalid.value = true
+    return
+  }
   emit('edit-minutes', parsed)
 }
 
@@ -250,6 +270,8 @@ onBeforeUnmount(() => {
 
 .day-task-menu {
   position: fixed;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px;
   border: 1px solid var(--faint);
   border-radius: 12px;
@@ -363,5 +385,11 @@ onBeforeUnmount(() => {
 .day-task-menu-btn.ghost:hover {
   border-color: color-mix(in srgb, var(--mid) 40%, var(--surface));
   color: var(--dark);
+}
+.day-task-menu-hint { margin: 2px 6px 8px; font-size: 12px; color: var(--dark); }
+@media (max-width: 760px), (pointer: coarse) {
+  .day-task-menu button, .day-task-menu-input { min-height: 44px; }
+  .day-task-menu-input { font-size: 16px; }
+  .day-task-menu-item { font-size: 14px; }
 }
 </style>

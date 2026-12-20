@@ -78,6 +78,13 @@
           ></textarea>
         </label>
 
+        <details v-if="trait.hasOverrides" class="profile-suggestion">
+          <summary>查看最新分析建议</summary>
+          <p>{{ trait.suggestedTitle }} · 影响比例 {{ percent(trait.suggestedImpactRatio ?? 0) }}%</p>
+          <p>{{ trait.generatedSummary }}</p>
+          <button type="button" :disabled="profile.saving" @click="useSuggestion(trait)">恢复自动更新</button>
+        </details>
+
         <div class="profile-impact">
           <div class="profile-impact-head">
             <span>{{ t('profile.impact', '影响比例') }}</span>
@@ -122,20 +129,14 @@
 
 <script setup lang="ts">
 import type { UserProfileEvidenceRecord, UserProfileTraitRecord } from '@plainlist/shared';
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 import { renderSafeMarkdown } from '@/features/chatgpt-activity/safeMarkdown';
 import { useUserProfileStore } from '@/features/user-profile/model/useUserProfileStore';
 import { useI18nStore } from '@/shared/i18n/useI18nStore';
 
-interface TraitEdit {
-  title: string;
-  userSummary: string;
-  impactRatio: number;
-}
-
 const profile = useUserProfileStore();
 const i18n = useI18nStore();
-const edits = reactive<Record<number, TraitEdit>>({});
+const editFor = (trait: UserProfileTraitRecord) => profile.drafts[trait.id] ?? profile.editFor(trait);
 const openTraitId = ref<number | null>(null);
 const fullEvidence = reactive<Record<number, UserProfileEvidenceRecord[]>>({});
 const evidenceLoading = ref(false);
@@ -152,30 +153,21 @@ function percent(value: number) {
   return Math.round(Math.max(0, Math.min(1, value)) * 100);
 }
 
-function syncEdits() {
-  for (const trait of profile.traits) {
-    edits[trait.id] = {
-      title: trait.title,
-      userSummary: trait.userSummary ?? trait.generatedSummary,
-      impactRatio: trait.impactRatio,
-    };
-  }
-}
-
-function editFor(trait: UserProfileTraitRecord): TraitEdit {
-  if (!edits[trait.id]) {
-    edits[trait.id] = {
-      title: trait.title,
-      userSummary: trait.userSummary ?? trait.generatedSummary,
-      impactRatio: trait.impactRatio,
-    };
-  }
-  return edits[trait.id];
+let evidenceRevision = 0;
+async function useSuggestion(trait: UserProfileTraitRecord) {
+  if (!window.confirm('放弃本卡片编辑并恢复自动更新标题、描述和影响比例？')) return;
+  await profile.updateTrait(trait.id, { resetOverrides: true }).catch(() => {});
 }
 
 async function runAnalyze() {
   message.value = '';
-  const result = await profile.analyze();
+  const result = await profile.analyze().catch(() => null);
+  if (!result) return;
+  evidenceRevision++;
+  for (const key of Object.keys(fullEvidence)) delete fullEvidence[Number(key)];
+  const current = profile.traits.find(item => item.id === openTraitId.value);
+  openTraitId.value = null;
+  if (current) await toggleEvidence(current);
   message.value = t(
     'profile.analyze_done',
     '分析完成：生成 {evidence} 条证据，覆盖 {traits} 条画像。',
@@ -186,35 +178,46 @@ async function runAnalyze() {
 async function saveTrait(trait: UserProfileTraitRecord) {
   message.value = '';
   const edit = editFor(trait);
-  await profile.updateTrait(trait.id, {
-    title: edit.title.trim(),
-    userSummary: edit.userSummary.trim() || null,
-    impactRatio: edit.impactRatio,
-  });
+  const changes = {
+    ...(edit.title !== trait.title && { title: edit.title.trim() }),
+    ...(edit.userSummary !== (trait.userSummary ?? trait.generatedSummary) && { userSummary: edit.userSummary.trim() || null }),
+    ...(edit.impactRatio !== trait.impactRatio && { impactRatio: edit.impactRatio }),
+  };
+  if (!Object.keys(changes).length) return;
+  const result = await profile.updateTrait(trait.id, changes).catch(() => null);
+  if (!result) return;
   message.value = t('profile.saved', '画像已保存。');
 }
 
 async function toggleTrait(trait: UserProfileTraitRecord, event: Event) {
   const enabled = (event.target as HTMLInputElement).checked;
-  await profile.updateTrait(trait.id, { enabled });
+  const input = event.target as HTMLInputElement;
+  await profile.updateTrait(trait.id, { enabled }).catch(() => { input.checked = trait.enabled; });
 }
 
 async function toggleEvidence(trait: UserProfileTraitRecord) {
   if (openTraitId.value === trait.id) {
     openTraitId.value = null;
+    evidenceRevision++;
+    evidenceLoading.value = false;
     return;
   }
 
+  const revision = ++evidenceRevision;
   openTraitId.value = trait.id;
+  evidenceLoading.value = false;
   if (fullEvidence[trait.id]) {
     return;
   }
 
   evidenceLoading.value = true;
   try {
-    fullEvidence[trait.id] = await profile.fetchEvidence(trait.id);
+    const evidence = await profile.fetchEvidence(trait.id);
+    if (revision === evidenceRevision) fullEvidence[trait.id] = evidence;
+  } catch {
+    if (revision === evidenceRevision) profile.error = '依据加载失败，请收起后重试。';
   } finally {
-    evidenceLoading.value = false;
+    if (revision === evidenceRevision) evidenceLoading.value = false;
   }
 }
 
@@ -222,15 +225,14 @@ function visibleEvidence(trait: UserProfileTraitRecord) {
   return fullEvidence[trait.id] ?? trait.evidence ?? [];
 }
 
-watch(() => profile.traits, syncEdits, { deep: true });
-
-onMounted(async () => {
-  await profile.fetch();
-  syncEdits();
+onMounted(() => {
+  void profile.fetch().catch(() => {});
 });
 </script>
 
 <style scoped>
+.profile-suggestion { font-size: 13px; color: var(--mid); }
+.profile-suggestion summary, .profile-suggestion button { cursor: pointer; }
 .profile-settings {
   display: flex;
   flex-direction: column;

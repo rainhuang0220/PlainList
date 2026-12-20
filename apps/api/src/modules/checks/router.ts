@@ -10,6 +10,10 @@ function respondError(error: unknown, res: any): void {
   }
 
   const status = typeof error === 'object' && error && 'status' in error ? Number((error as { status: number }).status) : 500;
+  if (!Number.isInteger(status) || status < 400 || status >= 500) {
+    res.status(500).json({ error: '打卡保存失败，请稍后再试。' });
+    return;
+  }
   res.status(status).json({ error: error instanceof Error ? error.message : 'server error' });
 }
 

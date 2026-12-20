@@ -292,11 +292,17 @@ export function parseWeeklySummaryContent(text: string): WeeklySummaryContent | 
   }
 }
 
+export function attributedEntries(day: WeeklyEvidenceDay) {
+  const both = day.diary?.trim() && day.chatgptJournal?.trim();
+  return [
+    { label: both ? `【${day.date} 手写日记】` : '', text: day.diary?.trim() ?? '' },
+    { label: both ? `【${day.date} ChatGPT】` : '', text: day.chatgptJournal?.trim() ?? '' },
+  ].filter(entry => entry.text);
+}
+
 export function composeDeterministicWeeklyContent(evidence: WeeklyEvidencePayload): WeeklySummaryContent | null {
   const relevantDays = evidence.days.filter((day) => day.date >= evidence.weekStart && day.date <= evidence.weekEnd);
-  const bodies = relevantDays
-    .map((day) => day.chatgptJournal?.trim() || day.diary?.trim() || '')
-    .filter(Boolean);
+  const bodies = relevantDays.flatMap(attributedEntries).map(entry => entry.label + entry.text);
   const completed = relevantDays.flatMap((day) => day.items.filter((item) => item.done).map((item) => `${day.date} 完成了${item.name}`));
   if (!bodies.length && !completed.length) {
     return null;
@@ -365,7 +371,7 @@ export function buildWeeklySummaryUserPrompt(evidence: WeeklyEvidencePayload): s
     '下面是已压缩、已排序的证据。只根据这些证据作答。',
     'conflicts 是日记与打卡的冲突提示，必须在 summary 或 concerns 中写明冲突，不能把未打卡写成未完成事实。',
     'days 覆盖本周以及用于比较的近 4 周。diary 为空表示该日没有日记，不表示该日荒废。',
-    'chatgptJournal 是本地 ChatGPT archive 派生的每日小记，不是用户手写日记，也不是 raw transcript。优先用它形成滚动周进展，但不要把它当成用户已经完成的唯一证据。',
+    'chatgptJournal 是本地 ChatGPT archive 派生的每日小记，不是用户手写日记，也不是 raw transcript。手写日记和自动小记都要保留，冲突时分别标注来源。自动小记不能单独证明完成。',
     'profile 是既有用户画像证据，仅作辅助，不得升级成诊断。',
     '',
     JSON.stringify(evidence),

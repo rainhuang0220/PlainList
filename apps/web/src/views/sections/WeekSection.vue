@@ -24,13 +24,22 @@
       </button>
     </div>
 
-    <p v-if="aiError && aiSummary" class="week-ai-banner">{{ aiError }}</p>
-
     <div v-show="weekView === 'ai'" class="week-ai-panel">
       <div v-if="aiStatus === 'loading'" class="week-ai-loading">
         {{ t('week.summary.loading', '正在整理本周观察…') }}
       </div>
-      <WeeklyReviewPanel v-else :result="weeklyResult" :weekly-insight="weeklyInsight" />
+      <div v-if="aiError || lastUpdated" class="week-ai-banner" role="status">
+        <span v-if="aiError">{{ aiError }}</span>
+        <span v-if="lastUpdated">{{ t('week.last_update', '上次更新') }} {{ lastUpdated }}</span>
+        <button v-if="aiError" type="button" :disabled="aiStatus === 'loading'" @click="refreshWeekly">
+          {{ t('week.refresh', '重新读取') }}
+        </button>
+      </div>
+      <WeeklyReviewPanel
+        v-if="weeklyResult && (weeklyResult.page || weeklyResult.content || weeklyResult.notice === 'no_data' || weeklyResult.status === 'no_data')"
+        :result="weeklyResult"
+        :weekly-insight="weeklyInsight"
+      />
     </div>
 
     <div v-show="weekView === 'data'" class="week-data-panel">
@@ -131,18 +140,18 @@
         :from="durationFrom"
         :to="durationTo"
       />
-      <HabitCheckCountsPanel :from="durationFrom" :to="durationTo" />
     </div>
   </section>
 </template>
 
 <script setup>
+import { reportLoadError } from '@/shared/api/backgroundLoad'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import * as echarts from 'echarts'
+import * as echarts from '@/shared/charts/dashboard'
 import DurationHoursPanel from '@/components/stats/DurationHoursPanel.vue'
-import HabitCheckCountsPanel from '@/components/stats/HabitCheckCountsPanel.vue'
 import WeeklyReviewPanel from '@/components/reviews/WeeklyReviewPanel.vue'
-import { completionPctForDate } from '@plainlist/shared'
+import { completionPctForDate, getWeekStart, parseDateKey, periodProgress, progressPct, toDateKey } from '@plainlist/shared'
+import { useTodayKey } from '@/shared/clock/useTodayKey'
 import { isoWeekScopeKey, weekDateRange } from '@/features/duration-stats/scopeKeys'
 import { usePlansStore } from '@/features/plans/model/usePlansStore'
 import { useChecksStore } from '@/features/checks/model/useChecksStore'
@@ -160,7 +169,6 @@ const i18n = useI18nStore()
 const weekView = ref('ai')
 const aiStatus = ref('loading')
 const aiError = ref('')
-const aiSummary = ref(null)
 const weeklyResult = ref(null)
 const weeklyInsight = ref(null)
 const api = useApi()
@@ -180,28 +188,17 @@ const MONTHS_S_DEFAULT = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep',
 
 function pad(value) { return String(value).padStart(2, '0') }
 
-const today = new Date()
+const todayKey = useTodayKey()
+const today = computed(() => parseDateKey(todayKey.value))
 const dayNamesShort = computed(() => i18n.L('DAYS_S', DAYS_S_DEFAULT))
 const monthNamesShort = computed(() => i18n.L('MONTHS_S', MONTHS_S_DEFAULT))
 
-const monday = computed(() => {
-  const date = new Date(today)
-  const dayOfWeek = date.getDay()
-  date.setDate(date.getDate() - (dayOfWeek === 0 ? 6 : dayOfWeek - 1))
-  date.setHours(0, 0, 0, 0)
-  return date
-})
-
-const durationRange = computed(() => weekDateRange(today))
+const monday = computed(() => getWeekStart(today.value))
+const durationRange = computed(() => weekDateRange(today.value))
 const durationFrom = computed(() => durationRange.value.from)
-const durationTo = computed(() => durationRange.value.to)
-const durationScopeKey = computed(() => isoWeekScopeKey(today))
-
-const weekNumber = computed(() => {
-  const start = new Date(today.getFullYear(), 0, 0)
-  const diff = today - start
-  return Math.ceil(Math.floor(diff / 86400000) / 7)
-})
+const durationTo = todayKey
+const durationScopeKey = computed(() => isoWeekScopeKey(today.value))
+const weekNumber = computed(() => durationScopeKey.value.slice(-2))
 
 const rangeLabel = computed(() => {
   const sunday = new Date(monday.value)
@@ -220,27 +217,23 @@ const chartTabs = computed(() => [
   { key: 'radar', label: t('week.chart.radar_short', 'Habits') },
 ])
 
-function dateKey(date) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-}
-
 function pctForDate(date) {
-  if (date > today) return null
-  return completionPctForDate(plansStore.plans, checksStore.checks, dateKey(date))?.pct ?? null
+  if (date > today.value) return null
+  return completionPctForDate(plansStore.plans, checksStore.checks, toDateKey(date))?.pct ?? null
 }
 
 const weekDays = computed(() => Array.from({ length: 7 }, (_, index) => {
   const date = new Date(monday.value)
   date.setDate(monday.value.getDate() + index)
-  const info = date > today
+  const info = date > today.value
     ? null
-    : completionPctForDate(plansStore.plans, checksStore.checks, dateKey(date))
+    : completionPctForDate(plansStore.plans, checksStore.checks, toDateKey(date))
   const pct = info?.pct ?? null
   return {
     date,
     label: dayNamesShort.value[date.getDay()],
-    isToday: date.toDateString() === today.toDateString(),
-    isFuture: date > today,
+    isToday: date.toDateString() === today.value.toDateString(),
+    isFuture: date > today.value,
     isComplete: pct === 100,
     isMissed: pct === 0,
     pct,
@@ -252,7 +245,7 @@ const weekDays = computed(() => Array.from({ length: 7 }, (_, index) => {
 const pcts = computed(() => weekDays.value.map((day) => day.pct))
 const dayLabels = computed(() => weekDays.value.map((day) => day.label))
 const validPcts = computed(() => pcts.value.filter((value) => value !== null))
-const avg = computed(() => validPcts.value.length ? Math.round(validPcts.value.reduce((left, right) => left + right, 0) / validPcts.value.length) : 0)
+const avg = computed(() => progressPct(weekScores.value) ?? 0)
 const activeDays = computed(() => validPcts.value.length)
 const maxPct = computed(() => validPcts.value.length ? Math.max(...validPcts.value) : 0)
 const bestDay = computed(() => {
@@ -261,21 +254,19 @@ const bestDay = computed(() => {
   return index >= 0 ? dayLabels.value[index] : '—'
 })
 
-const habits = computed(() => plansStore.plans.filter((plan) => plan.type === 'habit'))
-const todos = computed(() => plansStore.plans.filter((plan) => plan.type === 'todo'))
 
 function rangeDates(days) {
   return Array.from({ length: days }, (_, index) => {
-    const date = new Date(today)
+    const date = new Date(today.value)
     date.setHours(0, 0, 0, 0)
     date.setDate(date.getDate() - (days - 1 - index))
     return date
-  }).filter((date) => date <= today)
+  }).filter((date) => date <= today.value)
 }
 
 const momentumDays = computed(() => rangeDates(28).map((date) => ({
   date,
-  key: dateKey(date),
+  key: toDateKey(date),
   pct: pctForDate(date),
 })))
 
@@ -287,30 +278,21 @@ const momentumSeries = computed(() => momentumDays.value.map((day, index, list) 
     : null
 }))
 
-function planCompletion(plan, dates) {
-  if (!dates.length) return 0
-  const done = dates.filter((date) => checksStore.isChecked(plan.id, dateKey(date))).length
-  return Math.round(done / dates.length * 100)
-}
-
-const elapsedWeekDates = computed(() => weekDays.value.filter((day) => day.pct !== null).map((day) => day.date))
-const habitScores = computed(() => habits.value.map((habit) => ({
-  plan: habit,
-  pct: planCompletion(habit, elapsedWeekDates.value),
-})))
+const weekScores = computed(() => periodProgress(
+  plansStore.plans, checksStore.checks, weekDays.value.map(day => toDateKey(day.date)), todayKey.value,
+).scores)
+const habitScores = computed(() => weekScores.value.filter(row => row.plan.type === 'habit'))
+const habits = computed(() => habitScores.value.map(row => row.plan))
 
 const debtPlan = computed(() => {
-  if (!plansStore.plans.length || !elapsedWeekDates.value.length) {
-    return {
-      name: '—',
-      detail: t('week.diagnostic.waiting', 'Need real checked days before ranking weak points.'),
-    }
+  const target = weekScores.value.filter(row => row.done < row.total)
+    .sort((left, right) => left.pct - right.pct)[0]
+  if (!target) return {
+    name: '—',
+    detail: weekScores.value.length
+      ? t('week.diagnostic.complete', '本周已到期事项全部完成')
+      : t('week.diagnostic.waiting', 'Need real checked days before ranking weak points.'),
   }
-
-  const ranked = plansStore.plans
-    .map((plan) => ({ plan, pct: planCompletion(plan, elapsedWeekDates.value) }))
-    .sort((left, right) => left.pct - right.pct)
-  const target = ranked[0]
   return {
     name: target.plan.name,
     detail: t('week.diagnostic.debt_detail', '{pct}% this week. Move it earlier or shrink the task.', { pct: target.pct }),
@@ -325,27 +307,12 @@ const slotDefs = computed(() => [
 ])
 
 const weakSlot = computed(() => {
-  if (!plansStore.plans.length || !elapsedWeekDates.value.length) {
-    return {
-      label: '—',
-      detail: t('week.diagnostic.waiting', 'Need real checked days before ranking weak points.'),
-    }
-  }
-
   const ranked = slotDefs.value
-    .map((slot) => {
-      const slotPlans = plansStore.plans.filter((plan) => slot.test(Number.parseInt(plan.time.split(':')[0], 10) || 0))
-      const total = slotPlans.length * elapsedWeekDates.value.length
-      const done = slotPlans.reduce((sum, plan) => (
-        sum + elapsedWeekDates.value.filter((date) => checksStore.isChecked(plan.id, dateKey(date))).length
-      ), 0)
-      return {
-        label: slot.label,
-        total,
-        pct: total ? Math.round(done / total * 100) : 101,
-      }
-    })
-    .filter((slot) => slot.total > 0)
+    .map(slot => ({
+      label: slot.label,
+      pct: progressPct(weekScores.value.filter(({ plan }) => slot.test(Number.parseInt(plan.time, 10)))),
+    }))
+    .filter(slot => slot.pct !== null)
     .sort((left, right) => left.pct - right.pct)
 
   const target = ranked[0]
@@ -372,13 +339,8 @@ const recoveryCopy = computed(() => {
   return t('week.diagnostic.recovery_copy', 'Change from the previous tracked day.')
 })
 
-const habitAvg = computed(() => habitScores.value.length
-  ? Math.round(habitScores.value.reduce((sum, item) => sum + item.pct, 0) / habitScores.value.length)
-  : null)
-
-const todoAvg = computed(() => todos.value.length
-  ? Math.round(todos.value.reduce((sum, item) => sum + planCompletion(item, elapsedWeekDates.value), 0) / todos.value.length)
-  : null)
+const habitAvg = computed(() => progressPct(habitScores.value))
+const todoAvg = computed(() => progressPct(weekScores.value.filter(row => row.plan.type === 'todo')))
 
 const structureLabel = computed(() => {
   if (habitAvg.value === null && todoAvg.value === null) return '—'
@@ -537,7 +499,7 @@ function resizeCharts() {
   chartLine?.resize()
 }
 
-watch([pcts, habits], () => {
+watch([pcts, habitScores, momentumSeries], () => {
   chartRadar?.setOption(buildRadarOption(), true)
   chartBar?.setOption(buildBarOption(), true)
   chartLine?.setOption(buildLineOption(), true)
@@ -575,41 +537,73 @@ function onThemeChanged() {
   chartLine?.setOption(buildLineOption(), true)
 }
 
+const lastUpdated = computed(() => {
+  const result = weeklyResult.value
+  const stamp = result?.page?.currentWeek?.generatedAt || result?.generatedAt || result?.page?.previousClosedWeek?.generatedAt
+  if (!stamp || Number.isNaN(Date.parse(stamp))) return ''
+  return new Date(stamp).toLocaleString(i18n.locale)
+})
+
+let summaryRequest = 0
+let insightRequest = 0
 async function loadAiSummary() {
+  const version = ++summaryRequest
   aiStatus.value = 'loading'
   aiError.value = ''
   try {
     const result = await reviewsStore.fetchWeeklySummary()
+    if (version !== summaryRequest) return
     weeklyResult.value = result
     const presentation = presentWeeklyReview(result, t)
-    aiSummary.value = presentation.summary
-    aiStatus.value = result.page ? 'ready' : presentation.status
-    aiError.value = presentation.message
+    aiStatus.value = result.status
+    const empty = (result.page?.trueEmpty || !result.page)
+      && (result.notice === 'no_data' || result.status === 'no_data')
+    aiError.value = empty ? '' : presentation.message
   } catch {
-    aiError.value = t('week.summary.unavailable', '本期回顾暂不可用')
-    aiStatus.value = 'unavailable'
+    if (version !== summaryRequest) return
+    aiError.value = t('week.summary.fetch_error', '周回顾读取失败，请重试。数据详情仍可查看。')
+    aiStatus.value = 'error'
   }
 }
 
 async function loadWeeklyInsight() {
+  const version = ++insightRequest
   try {
     const result = await api.get(`/activity/weekly?weekStart=${durationFrom.value}`)
-    if (result?.content) weeklyInsight.value = result.content
+    if (version === insightRequest) weeklyInsight.value = result?.content ?? null
   } catch {
-    // Insight is a derived enhancement: the descriptive weekly summary remains usable.
+    // Optional insights should never block the independent summary.
   }
 }
 
-onMounted(() => {
+function refreshWeekly() {
+  void loadAiSummary()
+  void loadWeeklyInsight()
+}
+
+function loadWeek() {
   const start = rangeDates(35)[0]
-  checksStore.fetchRange(dateKey(start), dateKey(today))
+  void checksStore.fetchRange(toDateKey(start), todayKey.value).catch(reportLoadError)
+  refreshWeekly()
+}
+
+watch(todayKey, () => {
+  weeklyResult.value = null
+  weeklyInsight.value = null
+  loadWeek()
+})
+
+onMounted(() => {
   document.addEventListener('theme:changed', onThemeChanged)
   window.addEventListener('resize', resizeCharts)
-  loadAiSummary()
-  loadWeeklyInsight()
+  window.addEventListener('chatgpt-activity:synced', refreshWeekly)
+  loadWeek()
 })
 
 onBeforeUnmount(() => {
+  summaryRequest++
+  insightRequest++
+  window.removeEventListener('chatgpt-activity:synced', refreshWeekly)
   document.removeEventListener('theme:changed', onThemeChanged)
   window.removeEventListener('resize', resizeCharts)
   chartRadar?.dispose()
@@ -619,6 +613,8 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.week-ai-banner { display: flex; flex-wrap: wrap; gap: .7rem; align-items: center; }
+.week-ai-banner button { padding: .4rem .65rem; color: var(--dark); border: 1px solid var(--muted); border-radius: 6px; cursor: pointer; }
 .section {
   /* Keep global top padding so sticky nav does not cover the title */
   padding-left: calc(20px + var(--safe-left, 0px));

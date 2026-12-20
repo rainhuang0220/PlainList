@@ -75,3 +75,23 @@ describe('useAuthStore', () => {
     expect(auth.isLoggedIn).toBe(false);
   });
 });
+
+it('expires the old identity immediately and orders logout after pending token writes', async () => {
+  setActivePinia(createPinia());
+  let release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+  vi.mocked(setToken).mockImplementationOnce(async token => {
+    await gate;
+    memory.set('pl_token', token);
+  });
+  const auth = useAuthStore();
+  const login = auth.setAuth('first', 'alice', false, 42);
+  expect(auth.userId).toBe(42);
+  const version = auth.sessionVersion;
+  const leaving = auth.logout();
+  expect(auth.userId).toBeNull();
+  expect(auth.sessionVersion).toBeGreaterThan(version);
+  release();
+  await Promise.all([login, leaving]);
+  expect(memory.has('pl_token')).toBe(false);
+});

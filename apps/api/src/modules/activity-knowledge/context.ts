@@ -1,4 +1,7 @@
 import { normalizeWeekStart, shiftDateKey, type AuthenticatedUser } from '@plainlist/shared';
+import { decodeJson } from '../../db/json';
+import { dailyContent, stringArray, weeklyContent } from './content';
+import { WEEK_GOALS_SQL } from '../activity-goals/snapshots';
 import { pool } from '../../db/pool';
 
 export const WEEK_CONTEXT_MAX_BYTES = 24 * 1024;
@@ -11,17 +14,6 @@ type GoalRow = {
   time_horizon: string; domain: string | null; success_signals: string[] | string;
 };
 
-function parseObject(value: string | JsonObject | null): JsonObject | null {
-  if (!value) return null;
-  if (typeof value === 'object') return value;
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? parsed as JsonObject : null;
-  } catch {
-    return null;
-  }
-}
-
 function stringValue(value: unknown, max: number): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined;
 }
@@ -32,16 +24,6 @@ function stringList(value: unknown, maxItems: number, maxLength: number): string
     const text = stringValue(item, maxLength);
     return text ? [text] : [];
   }).slice(0, maxItems);
-}
-
-function parseList(value: string[] | string): string[] {
-  if (Array.isArray(value)) return value;
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
-  } catch {
-    return [];
-  }
 }
 
 function compactWeekly(content: JsonObject | null) {
@@ -64,7 +46,8 @@ function compactWeekly(content: JsonObject | null) {
 }
 
 function compactDaily(row: DailyRow) {
-  const content = parseObject(row.content) ?? {};
+  const content = decodeJson(dailyContent(row.date_key), row.content);
+  if (!content) return [];
   return {
     dateKey: row.date_key,
     mainProgress: stringValue(content.mainProgress, 320) ?? '',
@@ -84,8 +67,7 @@ function enforceBudget<T extends {
   while (Buffer.byteLength(JSON.stringify(context), 'utf8') > WEEK_CONTEXT_MAX_BYTES && context.daily.length) {
     context.daily.pop();
   }
-  while (Buffer.byteLength(JSON.stringify(context), 'utf8') > WEEK_CONTEXT_MAX_BYTES
-    && context.goals.some((goal) => goal.description || goal.successSignals.length)) {
+  if (Buffer.byteLength(JSON.stringify(context), 'utf8') > WEEK_CONTEXT_MAX_BYTES) {
     for (const goal of context.goals) {
       goal.description = undefined;
       goal.successSignals = goal.successSignals.slice(0, 1);
@@ -120,13 +102,9 @@ export async function getWeekContext(user: AuthenticatedUser, rawWeekStart: stri
      WHERE user_id = ? AND date_key BETWEEN ? AND ? AND status = 'ready' AND content IS NOT NULL
      ORDER BY date_key ASC LIMIT 7`, [user.id, weekStart, weekEnd],
   );
-  const [goalRows] = await pool.query(
-    `SELECT id, title, description, priority_rank, time_horizon, domain, success_signals
-     FROM activity_goals WHERE user_id = ? AND status = 'active'
-     ORDER BY priority_rank ASC, id ASC LIMIT 12`, [user.id],
-  );
-  const intelligence = compactWeekly(parseObject(weekly?.content ?? null));
-  const daily = intelligence ? [] : (Array.isArray(dailyRows) ? dailyRows as DailyRow[] : []).map(compactDaily);
+  const [goalRows] = await pool.query(WEEK_GOALS_SQL + ' LIMIT 12', [user.id, weekStart]);
+  const intelligence = weekly?.status === 'ready' ? compactWeekly(decodeJson(weeklyContent(weekStart), weekly.content)) : null;
+  const daily = intelligence ? [] : (Array.isArray(dailyRows) ? dailyRows as DailyRow[] : []).flatMap(compactDaily);
   const goals = (Array.isArray(goalRows) ? goalRows as GoalRow[] : []).map((goal) => ({
     id: goal.id,
     title: goal.title.slice(0, 160),
@@ -134,7 +112,7 @@ export async function getWeekContext(user: AuthenticatedUser, rawWeekStart: stri
     priority: goal.priority_rank,
     domain: goal.domain?.slice(0, 80) ?? null,
     timeHorizon: goal.time_horizon,
-    successSignals: parseList(goal.success_signals).map((item) => item.slice(0, 240)).slice(0, 4),
+    successSignals: stringArray(goal.success_signals).map((item) => item.slice(0, 240)).slice(0, 4),
   }));
   return enforceBudget({
     weekStart,

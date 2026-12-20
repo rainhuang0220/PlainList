@@ -17,7 +17,17 @@
       </span>
     </button>
 
-    <div v-show="expanded" class="dhp-body">
+    <div v-show="expanded" class="dhp-body" :aria-busy="prefBusy">
+      <p v-if="prefError" role="alert" class="dhp-feedback">
+        {{ prefError }}
+        <button v-if="loadFailed" type="button" class="dhp-action" :disabled="prefBusy" @click="ensurePrefs">
+          {{ t('stats.hours.reload', '重新读取') }}
+        </button>
+      </p>
+      <p v-else-if="prefNotice" role="status" class="dhp-feedback">{{ prefNotice }}</p>
+      <p v-if="stats.hourRows.length || hiddenPlans.length" class="dhp-merge-hint">
+        {{ t('stats.hours.hidden_hint', '隐藏的项目不计入本期总时长，打卡记录保留。点击下方已隐藏的项目可恢复。') }}
+      </p>
       <div v-if="!stats.hourRows.length" class="dhp-empty">
         {{ t('stats.hours.empty', '完成且带时长的事项才会计入') }}
       </div>
@@ -30,7 +40,7 @@
             class="dhp-row"
             :class="{ selected: isSelected(row) }"
           >
-            <button type="button" class="dhp-row-main" @click="toggleSelect(row)">
+            <button type="button" class="dhp-row-main" :disabled="prefBusy" @click="toggleSelect(row)">
               <span class="dhp-row-name">{{ row.label }}</span>
               <span class="dhp-row-hours">{{ formatHours(row.hours) }} h</span>
             </button>
@@ -40,7 +50,7 @@
                 type="button"
                 class="dhp-action"
                 :title="t('stats.hours.hide', '移出')"
-                @click="onHide(row.planIds[0])"
+                :disabled="prefBusy" @click="onHide(row.planIds[0])"
               >
                 {{ t('stats.hours.hide_short', '隐') }}
               </button>
@@ -49,7 +59,7 @@
                 type="button"
                 class="dhp-action"
                 :title="t('stats.hours.unmerge', '拆分')"
-                @click="onUnmergeRow(row)"
+                :disabled="prefBusy" @click="onUnmergeRow(row)"
               >
                 {{ t('stats.hours.unmerge_short', '拆') }}
               </button>
@@ -66,6 +76,7 @@
           <input
             v-if="selectedRows.length === 2"
             v-model="mergeLabel"
+            :disabled="prefBusy"
             class="dhp-merge-input"
             type="text"
             maxlength="100"
@@ -76,12 +87,12 @@
             v-if="selectedRows.length === 2"
             type="button"
             class="dhp-merge-btn"
-            :disabled="!mergeLabel.trim()"
+            :disabled="prefBusy || !mergeLabel.trim()"
             @click="onMerge"
           >
             {{ t('stats.hours.merge', '合并') }}
           </button>
-          <button type="button" class="dhp-action" @click="clearSelection">
+          <button type="button" class="dhp-action" :disabled="prefBusy" @click="clearSelection">
             {{ t('stats.hours.cancel', '取消') }}
           </button>
         </div>
@@ -114,7 +125,7 @@
             :key="plan.id"
             type="button"
             class="dhp-chip"
-            @click="onRestore(plan.id)"
+            :disabled="prefBusy" @click="onRestore(plan.id)"
           >
             {{ plan.name }}
             <span class="dhp-chip-x">×</span>
@@ -130,7 +141,7 @@
             :key="`${merge.label}-${index}`"
             type="button"
             class="dhp-chip merge"
-            @click="onUnmerge(index)"
+            :disabled="prefBusy" @click="onUnmerge(index)"
           >
             {{ merge.label }}
             <span class="dhp-chip-x">×</span>
@@ -138,12 +149,14 @@
         </div>
       </div>
     </div>
+    <HabitCheckCountsPanel :items="totals.habitCounts" />
   </div>
 </template>
 
 <script setup>
-import { aggregateDurationStats } from '@plainlist/shared'
-import * as echarts from 'echarts'
+import { applyDurationPrefs, collectDurationTotals } from '@plainlist/shared'
+import HabitCheckCountsPanel from './HabitCheckCountsPanel.vue'
+import * as echarts from '@/shared/charts/dashboard'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useChecksStore } from '@/features/checks/model/useChecksStore'
 import { useDurationChartPrefsStore } from '@/features/duration-stats/useDurationChartPrefsStore'
@@ -187,15 +200,15 @@ async function toggleExpanded() {
 
 const prefs = computed(() => prefsStore.getPrefs(props.scope, props.scopeKey))
 
-const stats = computed(() =>
-  aggregateDurationStats({
+const totals = computed(() =>
+  collectDurationTotals({
     plans: plansStore.plans,
     checks: checksStore.checks,
     from: props.from,
     to: props.to,
-    prefs: prefs.value,
   }),
 )
+const stats = computed(() => applyDurationPrefs(totals.value, prefs.value))
 
 const radarEnabled = computed(() => stats.value.hourRows.length >= 3)
 
@@ -252,43 +265,69 @@ function setChartMode(mode) {
   chartMode.value = mode
 }
 
-async function ensurePrefs() {
-  await prefsStore.load(props.scope, props.scopeKey)
+const prefBusy = ref(false)
+const prefNotice = ref('')
+const prefError = ref('')
+const loadFailed = ref(false)
+let prefRequest = 0
+
+async function runPreference(action, notice) {
+  if (prefBusy.value) return
+  const request = ++prefRequest
+  prefBusy.value = true
+  prefNotice.value = ''
+  prefError.value = ''
+  loadFailed.value = false
+  try {
+    await action(props.scope, props.scopeKey)
+    if (request !== prefRequest) return
+    if (notice) clearSelection()
+    prefNotice.value = notice
+  } catch (error) {
+    if (request !== prefRequest) return
+    loadFailed.value = !notice || !prefsStore.isLoaded(props.scope, props.scopeKey)
+    if (loadFailed.value || error?.status === 409) clearSelection()
+    prefError.value = loadFailed.value
+      ? t('stats.hours.load_error', '时长偏好读取失败，当前总时长可能未反映最新设置，请重试。')
+      : error?.status === 409
+        ? t('stats.hours.conflict', '其他页面已更新偏好。已重新读取，请核对后重试。')
+        : t('stats.hours.save_error', '时长偏好保存失败，请重试。')
+  } finally {
+    if (request === prefRequest) prefBusy.value = false
+  }
 }
 
-async function onHide(planId) {
-  clearSelection()
-  await prefsStore.hidePlan(props.scope, props.scopeKey, planId)
+function ensurePrefs() {
+  return runPreference(prefsStore.load, '')
 }
 
-async function onRestore(planId) {
-  await prefsStore.restorePlan(props.scope, props.scopeKey, planId)
+function onHide(planId) {
+  return runPreference((scope, key) => prefsStore.hidePlan(scope, key, planId),
+    t('stats.hours.hidden_ok', '已隐藏，本期总时长已更新。'))
 }
 
-async function onMerge() {
-  if (selectedRows.value.length !== 2) return
+function onRestore(planId) {
+  return runPreference((scope, key) => prefsStore.restorePlan(scope, key, planId),
+    t('stats.hours.restored', '已恢复计入本期总时长。'))
+}
+
+function onMerge() {
   const label = mergeLabel.value.trim()
-  if (!label) return
-  const planIds = [...new Set(selectedRows.value.flatMap((row) => row.planIds))]
-  const current = await prefsStore.ensureLoaded(props.scope, props.scopeKey)
-  const nextMerges = current.merges.filter(
-    (merge) => !merge.planIds.some((id) => planIds.includes(id)),
-  )
-  nextMerges.push({ label, planIds })
-  clearSelection()
-  await prefsStore.save(props.scope, props.scopeKey, {
-    hiddenPlanIds: current.hiddenPlanIds,
-    merges: nextMerges,
-  })
+  if (selectedRows.value.length !== 2 || !label) return
+  const planIds = selectedRows.value.flatMap(row => row.planIds)
+  return runPreference((scope, key) => prefsStore.mergePlans(scope, key, label, planIds),
+    t('stats.hours.merged', '已合并，总时长不变。'))
 }
 
-async function onUnmerge(index) {
-  await prefsStore.unmerge(props.scope, props.scopeKey, index)
+function onUnmerge(index) {
+  return runPreference((scope, key) => prefsStore.unmerge(scope, key, index),
+    t('stats.hours.unmerged', '已拆分，总时长不变。'))
 }
 
-async function onUnmergeRow(row) {
-  const index = prefs.value.merges.findIndex((merge) => samePlanIds(merge.planIds, row.planIds))
-  if (index >= 0) await onUnmerge(index)
+function onUnmergeRow(row) {
+  const index = prefs.value.merges.findIndex(merge =>
+    samePlanIds(merge.planIds.filter(id => !prefs.value.hiddenPlanIds.includes(id)), row.planIds))
+  if (index >= 0) return onUnmerge(index)
 }
 
 function getCSSVar(name) {
@@ -427,6 +466,7 @@ watch(
   async () => {
     clearSelection()
     chartMode.value = 'bar'
+    prefBusy.value = false
     await ensurePrefs()
   },
 )
@@ -451,13 +491,14 @@ watch(
   { deep: true },
 )
 
-onMounted(async () => {
-  await ensurePrefs()
+onMounted(() => {
+  void ensurePrefs()
   window.addEventListener('resize', resizeChart)
   document.addEventListener('theme:changed', onThemeChanged)
 })
 
 onBeforeUnmount(() => {
+  prefRequest++
   window.removeEventListener('resize', resizeChart)
   document.removeEventListener('theme:changed', onThemeChanged)
   disposeChart()
@@ -465,6 +506,7 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.dhp-feedback { font-size: .85rem; color: var(--dark); }
 .dhp {
   margin-top: 1.1rem;
   border-top: 1px solid var(--faint);

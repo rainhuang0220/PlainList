@@ -1,5 +1,6 @@
 import type { AiProvider, AiUserSettings, AiUserSettingsView } from '@plainlist/shared';
 import { USER_SETTING_KEYS, aiUserSettingsSchema } from '@plainlist/shared';
+import { z } from 'zod';
 import { env } from '../../config/env';
 import { pool } from '../../db/pool';
 
@@ -24,65 +25,57 @@ export async function setUserSetting(userId: number, keyName: string, value: str
   );
 }
 
-/**
- * 新用户 AI 速记默认配置。
- * 若 `AI_USER_DEFAULT_API_KEY` 为空 → 返回 null（不预置，走服务端 .env 兜底）。
- * 否则返回按 env 组装的完整 AiUserSettings，注册 / seed 时调用 `seedDefaultAiSettings()` 写入。
- */
-export function getDefaultAiSettings(): AiUserSettings | null {
-  const apiKey = env.AI_USER_DEFAULT_API_KEY.trim();
-  if (!apiKey) {
-    return null;
-  }
+type StoredAiSettings = AiUserSettings & { useServerDefault?: boolean };
 
-  const providerRaw = env.AI_USER_DEFAULT_PROVIDER.trim();
-  const provider: AiProvider = providerRaw === 'anthropic' ? 'anthropic' : 'openai';
-  const baseUrl = env.AI_USER_DEFAULT_BASE_URL.trim() || env.AI_REVIEW_BASE_URL;
-  const model = env.AI_USER_DEFAULT_MODEL.trim() || env.AI_REVIEW_MODEL;
-  const intakeModel = env.AI_USER_DEFAULT_INTAKE_MODEL.trim();
+export const aiSettingsDraftSchema = aiUserSettingsSchema.extend({
+  useServerDefault: z.boolean().optional(),
+});
 
+const overrideSchema = aiUserSettingsSchema.pick({
+  model: true, intakeModel: true, timeoutMs: true,
+});
+
+/** Server presets never contain a credential or accept a client-supplied endpoint. */
+function serverPreset(): AiUserSettingsView['serverPreset'] {
+  if (isPlaceholderKey(env.AI_USER_DEFAULT_API_KEY)) return undefined;
+  const provider = env.AI_USER_DEFAULT_PROVIDER.trim() === 'anthropic' ? 'anthropic' : 'openai';
   return {
     provider,
-    baseUrl,
-    model,
-    intakeModel,
-    apiKey,
+    baseUrl: env.AI_USER_DEFAULT_BASE_URL.trim() || env.AI_REVIEW_BASE_URL,
+    model: env.AI_USER_DEFAULT_MODEL.trim() || env.AI_REVIEW_MODEL,
+    intakeModel: env.AI_USER_DEFAULT_INTAKE_MODEL.trim(),
     timeoutMs: env.AI_REVIEW_TIMEOUT_MS,
     anthropicVersion: provider === 'anthropic' ? env.AI_ANTHROPIC_VERSION : undefined,
   };
 }
 
-export async function seedDefaultAiSettings(userId: number): Promise<boolean> {
-  const defaults = getDefaultAiSettings();
-  if (!defaults) {
-    return false;
-  }
+export function getDefaultAiSettings(): StoredAiSettings | null {
+  const preset = serverPreset();
+  return preset ? { ...preset, useServerDefault: true, apiKey: '' } : null;
+}
 
-  await setUserSetting(userId, USER_SETTING_KEYS.aiSettings, JSON.stringify(defaults));
+export async function seedDefaultAiSettings(userId: number): Promise<boolean> {
+  if (!getDefaultAiSettings()) return false;
+  await setUserSetting(userId, USER_SETTING_KEYS.aiSettings, JSON.stringify({ useServerDefault: true }));
   return true;
 }
 
-/**
- * 把服务端 `AI_USER_DEFAULT_*` 套到当前用户，覆盖用户原有 ai_settings。
- * 返回 null 表示服务端未配置默认（接口返回 503）。
- * 返回的 view **额外带明文 apiKey**（仅这一次返回），便于前端演示时把表单填好。
- */
-export async function applyDefaultAiSettings(
-  userId: number,
-): Promise<(AiUserSettingsView & { apiKey: string }) | null> {
+/** Kept for older clients. Applying a preset only previews the draft until PUT /settings. */
+export async function applyDefaultAiSettings(userId: number): Promise<AiUserSettingsView | null> {
   const defaults = getDefaultAiSettings();
-  if (!defaults) {
-    return null;
-  }
-
-  await setUserSetting(userId, USER_SETTING_KEYS.aiSettings, JSON.stringify(defaults));
-  const view = await getAiSettingsView(userId);
-  return { ...view, apiKey: defaults.apiKey };
+  return defaults ? settingsView(userId, defaults) : null;
 }
 
 function isPlaceholderKey(key: string): boolean {
   const trimmed = key.trim();
   return !trimmed || trimmed === 'your-api-key';
+}
+
+function serverKeySource(key: string): 'preset' | 'fallback' | null {
+  if (isPlaceholderKey(key)) return null;
+  if (key === env.AI_USER_DEFAULT_API_KEY.trim()) return 'preset';
+  if (key === env.AI_REVIEW_API_KEY.trim()) return 'fallback';
+  return null;
 }
 
 export interface ResolvedAiConfig {
@@ -148,30 +141,46 @@ function serverEnvConfig(): ResolvedAiConfig | null {
   };
 }
 
-export async function loadUserAiSettings(userId: number): Promise<AiUserSettings | null> {
+export async function loadUserAiSettings(userId: number): Promise<StoredAiSettings | null> {
   const raw = await getUserSetting(userId, USER_SETTING_KEYS.aiSettings);
-  if (!raw) {
-    return null;
-  }
+  if (!raw) return null;
 
   try {
-    const parsed = aiUserSettingsSchema.parse(JSON.parse(raw));
-    return {
-      provider: parsed.provider,
-      baseUrl: parsed.baseUrl,
-      model: parsed.model,
-      intakeModel: parsed.intakeModel ?? '',
-      apiKey: parsed.apiKey ?? '',
-      timeoutMs: parsed.timeoutMs,
-      anthropicVersion: parsed.anthropicVersion,
-    };
+    const stored = JSON.parse(raw);
+    // Protect pre-migration installations too. Never trust an old copy's endpoint.
+    const key = typeof stored?.apiKey === 'string' ? stored.apiKey.trim() : '';
+    const source = serverKeySource(key);
+    if (stored?.useServerDefault === true || source === 'preset') {
+      const defaults = getDefaultAiSettings();
+      if (!defaults) return null;
+      const overrides = overrideSchema.safeParse({ ...defaults, ...stored });
+      return overrides.success ? { ...defaults, ...overrides.data } : defaults;
+    }
+    if (source === 'fallback' || (stored?.useServerDefault === false && !key)) return null;
+    return aiUserSettingsSchema.parse(stored);
   } catch {
     return null;
   }
 }
 
-export function resolveAiConfig(userSettings: AiUserSettings | null): ResolvedAiConfig | null {
+export function resolveAiConfig(userSettings: StoredAiSettings | null): ResolvedAiConfig | null {
   const userKey = userSettings?.apiKey?.trim() ?? '';
+  const source = serverKeySource(userKey);
+  if (source === 'fallback') return serverEnvConfig();
+  if (userSettings && (userSettings.useServerDefault || source === 'preset')) {
+    const defaults = getDefaultAiSettings();
+    if (!defaults) return serverEnvConfig();
+    return {
+      provider: defaults.provider,
+      baseUrl: defaults.baseUrl,
+      model: userSettings.model,
+      timeoutMs: userSettings.timeoutMs,
+      apiKey: env.AI_USER_DEFAULT_API_KEY.trim(),
+      anthropicVersion: env.AI_ANTHROPIC_VERSION,
+      source: 'server',
+    };
+  }
+
   if (userSettings && !isPlaceholderKey(userKey)) {
     return {
       provider: userSettings.provider,
@@ -222,78 +231,76 @@ export function resolveIntakeAiConfig(
   };
 }
 
-export async function getAiSettingsView(userId: number): Promise<AiUserSettingsView> {
-  const stored = await loadUserAiSettings(userId);
+async function settingsView(userId: number, stored: StoredAiSettings | null): Promise<AiUserSettingsView> {
   const effective = resolveAiConfig(stored);
-  const userKey = stored?.apiKey?.trim() ?? '';
-  const intakeModel = stored?.intakeModel?.trim() ?? '';
-  const effectiveIntakeModel = effective
-    ? resolveIntakeModel(stored, effective)
-    : (env.AI_INTAKE_MODEL.trim() || env.AI_REVIEW_MODEL);
   const last = await lastSuccessfulReviewRuntime(userId);
-  const runtime = {
+  return {
+    serverPreset: serverPreset(),
+    provider: stored?.provider ?? env.AI_PROVIDER,
+    baseUrl: stored?.baseUrl ?? env.AI_REVIEW_BASE_URL,
+    model: stored?.model ?? env.AI_REVIEW_MODEL,
+    intakeModel: stored?.intakeModel?.trim() ?? '',
+    effectiveIntakeModel: effective
+      ? resolveIntakeModel(stored, effective)
+      : (env.AI_INTAKE_MODEL.trim() || env.AI_REVIEW_MODEL),
+    timeoutMs: stored?.timeoutMs ?? env.AI_REVIEW_TIMEOUT_MS,
+    anthropicVersion: stored ? stored.anthropicVersion : env.AI_ANTHROPIC_VERSION,
+    apiKeyConfigured: Boolean(effective),
+    apiKeyPreview: effective?.source === 'user' ? maskApiKey(effective.apiKey) : null,
+    effectiveSource: effective?.source ?? 'none',
     effectiveProvider: effective?.provider ?? null,
     effectiveModel: effective?.model ?? null,
     effectiveHost: publicHost(effective?.baseUrl),
-    lastSuccessfulProvider: last.lastSuccessfulProvider,
-    lastSuccessfulModel: last.lastSuccessfulModel,
-  };
-
-  if (stored) {
-    return {
-      provider: stored.provider,
-      baseUrl: stored.baseUrl,
-      model: stored.model,
-      intakeModel,
-      effectiveIntakeModel,
-      timeoutMs: stored.timeoutMs,
-      anthropicVersion: stored.anthropicVersion,
-      apiKeyConfigured: !isPlaceholderKey(userKey),
-      apiKeyPreview: maskApiKey(userKey),
-      effectiveSource: effective?.source ?? 'none',
-      ...runtime,
-    };
-  }
-
-  const server = serverEnvConfig();
-  return {
-    provider: server?.provider ?? env.AI_PROVIDER,
-    baseUrl: server?.baseUrl ?? env.AI_REVIEW_BASE_URL,
-    model: server?.model ?? env.AI_REVIEW_MODEL,
-    intakeModel: '',
-    effectiveIntakeModel: server
-      ? resolveIntakeModel(null, server)
-      : (env.AI_INTAKE_MODEL.trim() || env.AI_REVIEW_MODEL),
-    timeoutMs: server?.timeoutMs ?? env.AI_REVIEW_TIMEOUT_MS,
-    anthropicVersion: server?.anthropicVersion ?? env.AI_ANTHROPIC_VERSION,
-    apiKeyConfigured: Boolean(server),
-    apiKeyPreview: server ? maskApiKey(server.apiKey) : null,
-    effectiveSource: server ? 'server' : 'none',
-    ...runtime,
+    ...last,
   };
 }
 
-export async function saveAiSettings(userId: number, payload: unknown): Promise<AiUserSettingsView> {
-  const incoming = aiUserSettingsSchema.parse(payload);
-  const existing = await loadUserAiSettings(userId);
+export async function getAiSettingsView(userId: number): Promise<AiUserSettingsView> {
+  return settingsView(userId, await loadUserAiSettings(userId));
+}
 
-  let apiKey = incoming.apiKey?.trim() ?? '';
-  if (!apiKey && existing?.apiKey) {
-    apiKey = existing.apiKey;
+/** Test and save must bind retained credentials to exactly the same destination. */
+export function resolveAiDraft(
+  incoming: z.output<typeof aiSettingsDraftSchema>,
+  existing: StoredAiSettings | null,
+): StoredAiSettings {
+  const { useServerDefault, ...fields } = incoming;
+  const apiKey = fields.apiKey.trim();
+  const draft = { ...fields, apiKey, intakeModel: fields.intakeModel.trim() };
+  if (apiKey) {
+    if (serverKeySource(apiKey)) {
+      throw serviceError(400, '请使用个人 API Key，或选择服务端预设。');
+    }
+    return draft;
   }
 
-  const next: AiUserSettings = {
-    provider: incoming.provider,
-    baseUrl: incoming.baseUrl,
-    model: incoming.model,
-    intakeModel: incoming.intakeModel?.trim() ?? '',
-    apiKey,
-    timeoutMs: incoming.timeoutMs,
-    anthropicVersion: incoming.anthropicVersion,
-  };
+  const defaults = (useServerDefault || existing?.useServerDefault) ? getDefaultAiSettings() : null;
+  if (useServerDefault && !defaults) {
+    throw serviceError(503, '服务端未配置 AI 预设。');
+  }
+  const bound = defaults ?? resolveAiConfig(existing);
+  if (bound && (bound.provider !== fields.provider
+    || bound.baseUrl.replace(/\/+$/, '') !== fields.baseUrl.replace(/\/+$/, ''))) {
+    throw serviceError(400, '更换协议或接口地址后，请重新输入 API Key。');
+  }
+  if (defaults) {
+    return { ...defaults, model: draft.model, intakeModel: draft.intakeModel, timeoutMs: draft.timeoutMs };
+  }
+  return { ...draft, apiKey: existing?.apiKey ?? '' };
+}
 
-  await setUserSetting(userId, USER_SETTING_KEYS.aiSettings, JSON.stringify(next));
-  return getAiSettingsView(userId);
+export async function saveAiSettings(userId: number, payload: unknown): Promise<AiUserSettingsView> {
+  const incoming = aiSettingsDraftSchema.parse(payload);
+  const next = resolveAiDraft(incoming, await loadUserAiSettings(userId));
+  const defaults = next.useServerDefault ? getDefaultAiSettings() : null;
+  const value = defaults ? {
+    useServerDefault: true,
+    model: next.model === defaults.model ? undefined : next.model,
+    intakeModel: next.intakeModel === defaults.intakeModel ? undefined : next.intakeModel,
+    timeoutMs: next.timeoutMs === defaults.timeoutMs ? undefined : next.timeoutMs,
+  } : next;
+  await setUserSetting(userId, USER_SETTING_KEYS.aiSettings, JSON.stringify(value));
+  return settingsView(userId, next);
 }
 
 export async function clearUserAiSettings(userId: number): Promise<AiUserSettingsView> {

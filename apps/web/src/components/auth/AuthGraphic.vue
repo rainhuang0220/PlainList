@@ -138,19 +138,20 @@
         </div>
       </div>
 
+      <slot />
       <div class="ag-foot">
         <button type="button" class="ag-link" @click="loginDemo">{{ t('graphic.demo', 'demo account') }}</button>
         <span class="ag-sep">·</span>
         <button type="button" class="ag-link" @click="openGuide">{{ t('graphic.guide', 'guide') }}</button>
         <span class="ag-sep">·</span>
-        <button type="button" class="ag-link" @click="emit('terminal')">{{ t('graphic.terminal', '› terminal') }}</button>
+        <button type="button" class="ag-link" :disabled="busy" @click="emit('terminal')">{{ t('graphic.terminal', '› terminal') }}</button>
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import type { AuthAccount, AuthSuccessResponse } from '@plainlist/shared';
+import type { AuthSuccessResponse } from '@plainlist/shared';
 import { DEMO_ACCOUNT } from '@plainlist/shared';
 import { computed, nextTick, onMounted, ref } from 'vue';
 import { isPassphraseLongEnough, passwordsMatch } from '@/features/auth/lib/passwordConfirm';
@@ -166,7 +167,7 @@ const emit = defineEmits<{
 
 const auth = useAuthStore();
 const localeStore = useLocaleStore();
-const { get, post } = useApi();
+const { post } = useApi();
 const i18n = useI18nStore();
 function t(key: string, fallback: string) {
   return i18n.t(key, fallback);
@@ -188,7 +189,7 @@ const showPassword = ref(false);
 const showPasswordConfirm = ref(false);
 const error = ref('');
 const busy = ref(false);
-const accounts = ref<AuthAccount[]>([]);
+const accounts = [{ username: DEMO_ACCOUNT.username }];
 const userInput = ref<HTMLInputElement | null>(null);
 
 const hint = computed(() =>
@@ -203,7 +204,9 @@ const submitLabel = computed(() => {
 });
 
 function switchMode(next: Mode) {
+  if (busy.value || mode.value === next) return;
   mode.value = next;
+  password.value = '';
   error.value = '';
   passwordConfirm.value = '';
   showPassword.value = false;
@@ -212,6 +215,10 @@ function switchMode(next: Mode) {
 }
 
 function pickAccount(name: string) {
+  if (username.value !== name) {
+    password.value = '';
+    showPassword.value = false;
+  }
   username.value = name;
   error.value = '';
 }
@@ -220,12 +227,8 @@ function isValidUsername(value: string) {
   return /^[a-zA-Z0-9_.-]{2,20}$/.test(value);
 }
 
-async function loadAccounts() {
-  accounts.value = await get<AuthAccount[]>('/auth/accounts').catch(() => []);
-}
-
 async function finish(response: AuthSuccessResponse, name: string) {
-  await auth.setAuth(response.token, name, response.isAdmin);
+  await auth.setAuth(response.token, name, response.isAdmin, response.userId);
   emit('login');
 }
 
@@ -258,10 +261,6 @@ async function doRegister() {
   }
   if (!passwordsMatch(password.value, passwordConfirm.value)) {
     error.value = t('graphic.err_pass_mismatch', 'Passphrases do not match.');
-    return;
-  }
-  if (accounts.value.some((account) => account.username === name)) {
-    error.value = t('graphic.err_taken', 'That name is already taken.');
     return;
   }
   try {
@@ -309,7 +308,7 @@ function openGuide() {
 }
 
 onMounted(() => {
-  loadAccounts();
+  if (window.matchMedia('(pointer: coarse)').matches) return;
   nextTick(() => userInput.value?.focus());
 });
 </script>
@@ -319,9 +318,9 @@ onMounted(() => {
   position: fixed;
   inset: 0;
   z-index: 9999;
-  display: grid;
-  place-items: center;
-  padding: 32px 20px;
+  display: flex;
+  bottom: var(--pl-keyboard-inset);
+  padding: calc(20px + var(--safe-top)) calc(16px + var(--safe-right)) calc(20px + var(--safe-bottom)) calc(16px + var(--safe-left));
   overflow-y: auto;
   background: var(--bg, #fff);
   color: var(--dark, #111);
@@ -329,6 +328,8 @@ onMounted(() => {
 }
 
 .ag-shell {
+  margin: auto;
+  min-width: 0;
   width: min(440px, 100%);
   display: flex;
   flex-direction: column;
@@ -503,5 +504,11 @@ onMounted(() => {
   .ag-eye { width: 44px; height: 44px; }
   .ag-submit { padding: 14px 0; font-size: 13px; min-height: 48px; }
   .ag-foot { flex-wrap: wrap; gap: 8px 10px; }
+}
+@media (pointer: coarse), (max-width: 760px) {
+  .auth-graphic { padding-block: calc(16px + var(--safe-top)) calc(16px + var(--safe-bottom)); }
+  .ag-tab, .ag-link, .ag-locale, .ag-chip { min-height: 44px; }
+  .ag-label, .ag-status, .ag-accounts-label { font-size: 12px; }
+  .ag-locale { min-width: 44px; }
 }
 </style>

@@ -1,7 +1,7 @@
 const { createHash } = require('node:crypto');
 const { lstat, readdir, readFile } = require('node:fs/promises');
 const path = require('node:path');
-const { extractDailySemanticFacts } = require('./daily-semantic-fact.cjs');
+const { extractDailySemanticFacts, statusFrom, splitSentences } = require('./daily-semantic-fact.cjs');
 
 const SOURCE_TYPE = 'chatgpt-local-sync';
 const MAX_ARCHIVE_BYTES = 8 * 1024 * 1024;
@@ -20,15 +20,17 @@ function archiveMeetsHistoricalStart(archive, startDate = DEFAULT_HISTORICAL_STA
   return dates.some((date) => date >= startDate);
 }
 
+const shanghaiDay = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 function shanghaiDateKey(iso) {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return null;
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(date);
+  const parts = shanghaiDay.formatToParts(date);
   const year = parts.find((part) => part.type === 'year')?.value;
   const month = parts.find((part) => part.type === 'month')?.value;
   const day = parts.find((part) => part.type === 'day')?.value;
@@ -70,7 +72,7 @@ function parseArchive(value) {
     updatedAt,
     messages,
     canonicalHash: canonicalHash({
-      conversationId,
+      extractorVersion: 2, conversationId,
       updatedAt,
       messages: messages.map(({ id, role, occurredAt, content }) => ({ id, role, occurredAt, content })),
     }),
@@ -78,7 +80,7 @@ function parseArchive(value) {
 }
 
 function activityKind(text) {
-  if (/(code|coding|scheduler|bug|debug|测试|回归|修复|开发|工程|代码)/i.test(text)) return 'engineering';
+  if (/(code|coding|scheduler|bug|debug|测试|回归|修复|开发|工程|代码|封板|发布|部署|合入)/i.test(text)) return 'engineering';
   if (/(research|paper|论文|研究|阅读)/i.test(text)) return 'research';
   if (/(learn|learning|学习|课程)/i.test(text)) return 'learning';
   if (/(plan|planning|计划|规划|方案)/i.test(text)) return 'planning';
@@ -95,11 +97,11 @@ function sanitizeUserText(text) {
     .trim();
 }
 
-function extractEventTitle(text, completed, kind) {
+function extractEventTitle(text, status, kind) {
   const cleaned = sanitizeUserText(text);
   const names = cleaned.match(/PlainList|Foreshadow|chatgpt-local-sync|DashScope|qwen[\w.+-]*|DeepSeek[\w.+-]*|scheduler|titlebar|Web|Desktop|Android|iOS|v?\d+\.\d+(?:\.\d+)?|[\u4e00-\u9fff]{2,12}(?:论文|项目|周报|小记|画像)?/gi) || [];
   const unique = [...new Set(names.map((name) => name.trim()).filter(Boolean))].slice(0, 4);
-  const verb = completed
+  const verb = status === 'planned' ? '计划' : status === 'discussed' ? '讨论' : status === 'completed'
     ? '完成'
     : /修复|排查|bug/i.test(cleaned) ? '修复'
       : /研究|阅读|论文/.test(cleaned) ? '研究'
@@ -107,7 +109,7 @@ function extractEventTitle(text, completed, kind) {
           : '推进';
   if (unique.length) return `${verb}${unique.join(' ')}`.slice(0, 80);
   const fallback = { engineering: '软件工程', research: '研究', learning: '学习', planning: '规划' }[kind] || '工作';
-  return completed ? `完成${fallback}` : `推进${fallback}`;
+  return `${verb}${fallback}`;
 }
 
 function normalizeFactKey(title) {
@@ -119,7 +121,7 @@ function selectLocalFacts(candidates) {
   const facts = [];
   const seen = new Set();
   for (const candidate of sorted) {
-    const key = normalizeFactKey(candidate.title);
+    const key = candidate.dateKey + ':' + normalizeFactKey(candidate.title);
     if (!key || seen.has(key)) continue;
     seen.add(key);
     facts.push({
@@ -136,17 +138,17 @@ function selectLocalFacts(candidates) {
 function buildLocalDigest(archive) {
   const candidates = archive.messages
     .filter((message) => message.role === 'user')
-    .map((message) => {
-      const kind = activityKind(message.content);
+    .flatMap((message) => splitSentences(message.content).map((sentence) => {
+      const kind = activityKind(sentence);
       if (!kind) return null;
-      const completed = /(已完成|完成|修复|解决|提交|发布|补了|写完)/.test(message.content);
+      const status = statusFrom(sentence);
       return {
         dateKey: message.dateKey,
         kind,
-        completed,
-        title: extractEventTitle(message.content, completed, kind),
+        completed: status === 'completed',
+        title: extractEventTitle(sentence, status, kind),
       };
-    })
+    }))
     .filter(Boolean);
   const facts = selectLocalFacts(candidates);
   const latest = facts.at(-1);
@@ -172,7 +174,8 @@ async function readStableJson(filePath, before, dependencies = {}) {
   const stat = dependencies.lstat || lstat;
   let text;
   try {
-    text = await read(filePath, 'utf8');
+    text = await read(filePath, dependencies.signal ? { encoding: 'utf8', signal: dependencies.signal } : 'utf8');
+    dependencies.signal?.throwIfAborted();
     const after = await stat(filePath);
     if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) {
       return { ok: false, code: 'file_changed_during_read' };
@@ -187,12 +190,13 @@ async function readStableJson(filePath, before, dependencies = {}) {
   }
 }
 
-async function scanArchiveDirectory(rootDirectory) {
+async function scanArchiveDirectory(rootDirectory, signal) {
   const archives = [];
   const issues = [];
   const jsonRoot = path.join(rootDirectory, 'JSON');
 
   async function visit(directory) {
+    signal?.throwIfAborted();
     const relativeDirectory = path.relative(jsonRoot, directory).split(path.sep);
     if (relativeDirectory.some((segment) => segment === '已删除' || segment === 'Deleted')) return;
     let entries;
@@ -203,6 +207,7 @@ async function scanArchiveDirectory(rootDirectory) {
       return;
     }
     for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+      signal?.throwIfAborted();
       const filePath = path.join(directory, entry.name);
       let info;
       try {
@@ -211,6 +216,7 @@ async function scanArchiveDirectory(rootDirectory) {
         issues.push({ code: 'file_unavailable', path: filePath, retryable: true });
         continue;
       }
+      signal?.throwIfAborted();
       if (info.isSymbolicLink()) {
         issues.push({ code: 'symlink_skipped', path: filePath, retryable: false });
         continue;
@@ -224,7 +230,8 @@ async function scanArchiveDirectory(rootDirectory) {
         issues.push({ code: 'oversize_json', path: filePath, retryable: false });
         continue;
       }
-      const stableRead = await readStableJson(filePath, info);
+      const stableRead = await readStableJson(filePath, info, { signal });
+      signal?.throwIfAborted();
       if (!stableRead.ok) {
         issues.push({ code: stableRead.code, path: filePath, retryable: true });
         continue;
@@ -238,6 +245,7 @@ async function scanArchiveDirectory(rootDirectory) {
   }
 
   await visit(jsonRoot);
+  signal?.throwIfAborted();
   return { archives, issues: issues.sort((left, right) => left.code.localeCompare(right.code)) };
 }
 

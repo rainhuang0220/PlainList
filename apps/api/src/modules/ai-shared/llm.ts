@@ -250,6 +250,7 @@ async function callOpenAiOnce(
   try {
     const response = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${config.apiKey}`,
@@ -341,6 +342,7 @@ async function callAnthropic(config: ResolvedAiConfig, request: ChatRequest): Pr
   try {
     const response = await fetch(anthropicMessagesUrl(baseUrl), {
       method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': config.apiKey,
@@ -401,10 +403,21 @@ async function callAnthropic(config: ResolvedAiConfig, request: ChatRequest): Pr
 }
 
 export async function chatComplete(config: ResolvedAiConfig, request: ChatRequest): Promise<ChatResult> {
-  if (config.provider === 'anthropic') {
-    return callAnthropic(config, request);
+  const redact = (value: string) => config.apiKey ? value.replaceAll(config.apiKey, '[redacted]') : value;
+  try {
+    const result = config.provider === 'anthropic'
+      ? await callAnthropic(config, request)
+      : await callOpenAi(config, request);
+    return { ...result, text: redact(result.text) };
+  } catch (error) {
+    // Providers can echo authorization headers or fragments in diagnostic bodies.
+    const status = error instanceof Error && 'status' in error ? Number(error.status) : 502;
+    if (config.source === 'server' && status !== 504) {
+      throw Object.assign(new Error('服务端模型请求失败，请稍后重试或联系管理员。'), { status });
+    }
+    const message = error instanceof Error ? error.message : '模型请求失败。';
+    throw Object.assign(new Error(redact(message)), { status });
   }
-  return callOpenAi(config, request);
 }
 
 export function aiProviderConfigured(config: ResolvedAiConfig | null): boolean {

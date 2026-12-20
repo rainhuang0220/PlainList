@@ -1,6 +1,9 @@
+import { dateKeySchema, timeSchema } from '../schemas/plans';
+import { toDateKey } from '../date';
 import type { AiIntakeItem } from '../types';
 import {
-  addHoursToTime,
+  formatTime,
+  parseIntakeHour,
   findOpenSlot,
   parseScheduleContext,
   timeToMinutes,
@@ -48,39 +51,70 @@ export function blockLeftPercent(start: string, dayStart = DAY_VIEW_START, dayEn
   return minutesToPercent(timeToMinutes(start), dayStart, dayEnd);
 }
 
-function itemEndTime(item: Pick<AiIntakeItem, 'time' | 'why' | 'note'>): string {
-  if (item.why && /^\d{2}:\d{2}$/.test(item.why)) {
-    return item.why;
+/** Convert legacy end-time hints once. Editing a start then keeps the chosen duration. */
+export function resolveIntakeDuration(item: AiIntakeItem): number | null {
+  if (item.durationMinutes !== undefined) return item.durationMinutes;
+  if (item.why && timeSchema.safeParse(item.why).success && timeSchema.safeParse(item.time).success) {
+    const delta = (timeToMinutes(item.why) - timeToMinutes(item.time) + 1440) % 1440;
+    if (delta) return delta;
   }
-  const continuous = item.note?.match(/连续\s*([0-9一二两俩三四五六七八九十]{1,2})\s*小时/);
-  if (continuous) {
-    const hours = Number(continuous[1]) || 1;
-    return addHoursToTime(item.time, hours);
-  }
-  return addHoursToTime(item.time, 0.5);
+  // Only infer a standalone or explicitly introduced duration. A lead time
+  // such as "提前15分钟提醒" must never turn into a saved appointment length.
+  const note = (item.note ?? '').trim().replace(/^.*?(?:连续|持续|至少|时长|耗时|预计)\s*[:：]?\s*/, '');
+  const hours = note.match(/^(\d+(?:\.\d+)?|[零一二两俩三四五六七八九十]+|半)\s*个?\s*(半)?\s*(?:小时|钟头|h\b)/i);
+  const remainder = note.slice(hours?.[0].length ?? 0).trim();
+  const minutes = remainder.match(/^(\d+|[零一二两俩三四五六七八九十]+)\s*分钟/);
+  if (/^(前|后)/.test(remainder.slice(minutes?.[0].length ?? 0).trim())) return null;
+  const h = !hours ? 0 : hours[1] === '半' ? 0.5 : Number(hours[1]) || parseIntakeHour(hours[1]) || 0;
+  const m = minutes ? parseIntakeHour(minutes[1]) ?? 0 : 0;
+  const total = h * 60 + (hours?.[2] ? 30 : 0) + m;
+  return Number.isInteger(total) && total > 0 && total <= 1440 ? total : null;
 }
 
-export function buildTimelineBlocksFromItems(items: AiIntakeItem[]): TimelineBlock[] {
+export interface ScheduleSlot {
+  dateKey: string;
+  start: string;
+  end: string;
+  durationMinutes: number | null;
+  startMinute: number;
+  endMinute: number;
+  crossesMidnight: boolean;
+}
+
+/** Wall-clock minutes relative to the selected calendar day, not elapsed milliseconds. */
+export function scheduleSlot(dateKey: string, start: string, durationMinutes: number | null): ScheduleSlot | null {
+  if (!dateKeySchema.safeParse(dateKey).success || !timeSchema.safeParse(start).success) return null;
+  if (durationMinutes !== null && (!Number.isInteger(durationMinutes) || durationMinutes < 1 || durationMinutes > 1440)) return null;
+  const startMinute = timeToMinutes(start);
+  const endMinute = startMinute + (durationMinutes ?? 0);
+  return {
+    dateKey, start, durationMinutes, startMinute, endMinute, crossesMidnight: endMinute >= 1440,
+    end: formatTime(Math.floor(endMinute / 60), endMinute % 60),
+  };
+}
+
+export function slotsOverlap(a: ScheduleSlot, b: ScheduleSlot): boolean {
+  // Compare calendar coordinates; adjacent endpoints don't overlap. A point
+  // occupies its own minute for comparison only, never for display or storage.
+  const offset = a.dateKey === b.dateKey ? 0 : (Date.parse(b.dateKey) - Date.parse(a.dateKey)) / 60000;
+  return a.startMinute < offset + b.startMinute + (b.durationMinutes ?? 1)
+    && offset + b.startMinute < a.startMinute + (a.durationMinutes ?? 1);
+}
+
+export function buildTimelineBlocksFromItems(items: AiIntakeItem[], dateKey = toDateKey(new Date())): (TimelineBlock & ScheduleSlot)[] {
   return [...items]
-    .sort((left, right) => {
-      const leftOrder = left.order ?? 99;
-      const rightOrder = right.order ?? 99;
-      if (leftOrder !== rightOrder) return leftOrder - rightOrder;
-      return left.time.localeCompare(right.time);
-    })
-    .map((item, index) => {
-      const end = itemEndTime(item);
-      const duration = timeToMinutes(end) - timeToMinutes(item.time);
-      const isPoint = duration <= 30;
-      return {
-        id: `item-${item.order ?? index}`,
-        kind: isPoint ? 'point' : 'item',
+    .sort((left, right) => (left.order ?? 99) - (right.order ?? 99) || left.time.localeCompare(right.time))
+    .flatMap((item, index) => {
+      const slot = scheduleSlot(dateKey, item.time, resolveIntakeDuration(item));
+      if (!slot) return [];
+      return [{
+        ...slot,
+        id: 'item-' + index,
+        kind: slot.durationMinutes == null ? 'point' as const : 'item' as const,
         label: item.name,
-        start: item.time,
-        end: isPoint ? addHoursToTime(item.time, 0.5) : end,
         meta: [item.note, item.why].filter(Boolean).join(' · ') || undefined,
         priority: item.priority,
-      };
+      }];
     });
 }
 
@@ -118,20 +152,6 @@ export function buildTimelineBlocks(text: string, items: AiIntakeItem[] = []): T
     }
   }
 
-  for (const [index, item] of items.entries()) {
-    const end = itemEndTime(item);
-    const isPoint = end === item.time || timeToMinutes(end) - timeToMinutes(item.time) <= 30;
-    blocks.push({
-      id: `item-${index}-${item.order ?? 0}`,
-      kind: isPoint ? 'point' : 'item',
-      label: item.name,
-      start: item.time,
-      end: isPoint ? addHoursToTime(item.time, 0.5) : end,
-      meta: item.note || item.why || undefined,
-      priority: item.priority,
-    });
-  }
-
   return blocks.sort((left, right) => timeToMinutes(left.start) - timeToMinutes(right.start));
 }
 
@@ -145,7 +165,7 @@ export interface ProcessedItemCard {
   priority?: string;
 }
 
-export function buildProcessedItemCards(items: AiIntakeItem[]): ProcessedItemCard[] {
+export function buildProcessedItemCards(items: AiIntakeItem[], dateKey = toDateKey(new Date())): ProcessedItemCard[] {
   return [...items]
     .sort((left, right) => {
       const leftOrder = left.order ?? 99;
@@ -153,15 +173,18 @@ export function buildProcessedItemCards(items: AiIntakeItem[]): ProcessedItemCar
       if (leftOrder !== rightOrder) return leftOrder - rightOrder;
       return left.time.localeCompare(right.time);
     })
-    .map((item) => ({
-      order: item.order ?? 0,
-      name: item.name,
-      time: item.time,
-      endTime: item.why && /^\d{2}:\d{2}$/.test(item.why) ? item.why : undefined,
-      type: item.type,
-      note: item.note,
-      priority: item.priority,
-    }));
+    .map((item) => {
+      const slot = scheduleSlot(dateKey, item.time, resolveIntakeDuration(item));
+      return {
+        order: item.order ?? 0,
+        name: item.name,
+        time: item.time,
+        endTime: slot?.durationMinutes ? slot.end : undefined,
+        type: item.type,
+        note: item.note,
+        priority: item.priority,
+      };
+    });
 }
 
 export function timeToTodayMs(time: string, referenceDate = new Date()): number {

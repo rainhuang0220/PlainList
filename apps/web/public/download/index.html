@@ -213,8 +213,16 @@
       return 'unknown';
     }
 
+    const releases = 'https://github.com/rainhuang0220/PlainList/releases/latest';
     function href(item) {
-      return item.mirrorUrl || item.url;
+      for (const raw of [item?.mirrorUrl, item?.url]) {
+        if (!raw) continue;
+        try {
+          const url = new URL(raw, location.origin);
+          if (['https://plainlist.space', 'https://github.com', location.origin].includes(url.origin)) return url.href;
+        } catch { /* Try the next release URL. */ }
+      }
+      return '';
     }
 
     function find(manifest, platform, arch) {
@@ -227,7 +235,7 @@
     }
 
     function button(item, label, primary) {
-      if (!item) return '';
+      if (!item || !href(item)) return '<p>本次清单暂无此安装包。</p><a class="btn btn-secondary" href="' + releases + '">查看 GitHub 发行版</a>';
       const cls = primary ? 'btn btn-primary' : 'btn btn-secondary';
       return '<a class="' + cls + '" href="' + href(item) + '">' + label + '</a>';
     }
@@ -250,14 +258,15 @@
         return res.json();
       })
       .then((manifest) => {
-        const rec = recommend(navigator.userAgent);
+        if (!Array.isArray(manifest.artifacts) || !/^[0-9]+[.][0-9]+[.][0-9]+(?:-[a-zA-Z0-9.-]+)?$/.test(manifest.version)) throw new Error('invalid manifest');
+        const rec = params.get('client') === 'android' ? 'android' : recommend(navigator.userAgent);
         const arm = find(manifest, 'macos', 'arm64');
         const intel = find(manifest, 'macos', 'x64');
         const android = find(manifest, 'android');
         const hero = document.getElementById('hero');
         const macHint = '1. 打开下载的 DMG<br>2. 将 PlainList 拖入“应用程序”<br>3. 首次打开若被 macOS 阻止，请前往“系统设置 → 隐私与安全性 → 仍要打开”';
         const downloadLabel = '下载 v' + manifest.version;
-        if (rec === 'android' && android) {
+        if (rec === 'android') {
           hero.innerHTML = '<p class="kicker"><span>01</span> 适合这台设备</p><div class="hero"><div class="hero-title">Android</div><p class="hero-meta">APK</p><div class="hero-actions">' + button(android, downloadLabel, true) + '</div></div>';
         } else if (rec === 'macos') {
           hero.innerHTML = '<p class="kicker"><span>01</span> 适合这台设备</p><div class="hero"><div class="hero-title">macOS</div><p class="hero-meta">无法从浏览器可靠区分芯片，请按电脑选择。<br>' + macHint + '</p><div class="hero-actions">' + button(arm, 'Apple Silicon · M1 / M2 / M3 / M4 等', true) + button(intel, 'Intel Mac', false) + '</div></div>';
@@ -275,12 +284,12 @@
         const sums = (manifest.artifacts || []).map((item) => item.sha256 + '  ' + item.filename).join('\n');
         document.getElementById('meta').innerHTML =
           '当前版本 v' + manifest.version +
-          (manifest.publishedAt ? ' · ' + String(manifest.publishedAt).slice(0, 10) : '') +
-          '<br><a href="' + manifest.githubRelease + '">GitHub Release</a>' +
+          (manifest.publishedAt ? ' · ' + String(manifest.publishedAt).slice(0, 10).replace(/[^0-9-]/g, '') : '') +
+          '<br><a href="' + (href({ url: manifest.githubRelease }) || releases) + '">GitHub Release</a>' +
           '<details class="checksums"><summary>查看校验值</summary><code>' + sums.replace(/</g, '') + '</code></details>';
       })
       .catch(() => {
-        document.getElementById('hero').innerHTML = '<p class="error">暂时无法读取版本信息，请稍后重试，或前往 GitHub Release。</p>';
+        document.getElementById('hero').innerHTML = '<p class="error">暂时无法读取版本信息，请稍后重试，或<a href="https://github.com/rainhuang0220/PlainList/releases/latest">查看 GitHub 发行版</a>。</p>';
         document.getElementById('grid').innerHTML = '<div class="card"><h3>Web</h3><p>浏览器</p><a class="btn btn-primary" href="https://plainlist.space">打开 PlainList</a></div>';
       });
   </script>

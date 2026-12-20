@@ -13,7 +13,7 @@ export const DEFAULT_THEME_VARS: ThemeVars = {
   '--surface': '#FFFFFF',
   '--dark': '#111111',
   '--mid': '#555555',
-  '--muted': '#999999',
+  '--muted': '#686868',
   '--faint': '#E4E4E4',
   '--faint2': '#EFEFEF',
 };

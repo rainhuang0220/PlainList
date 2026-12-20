@@ -5,19 +5,54 @@ import { ref } from 'vue';
 import { useApi } from '@/shared/api/useApi';
 import { usePlansStore } from '@/features/plans/model/usePlansStore';
 
+type Change = { done: boolean; actualMinutes?: number | null };
+type CellQueue = {
+  confirmed?: CheckDayState;
+  next?: Change;
+  running: Promise<void>;
+};
+
 export const useChecksStore = defineStore('checks', () => {
   const { get, put } = useApi();
   const checks = ref<ChecksByPlan>({});
 
-  async function fetchRange(from: string, to: string) {
-    const rows = await get<ChecksByPlan>(`/checks?from=${from}&to=${to}`);
-    Object.keys(rows).forEach((planId) => {
-      if (!checks.value[planId]) {
-        checks.value[planId] = {};
-      }
+  const plans = usePlansStore();
+  let version = 0;
+  let generation = 0;
+  const queues = new Map<string, CellQueue>();
+  const lastWrite = new Map<string, number>();
+  // Remember completed ranges while earlier reads are pending, including
+  // empty replies. An older response must not reintroduce an absent check.
+  const pendingReads = new Set<number>();
+  let completed: { from: string; to: string; version: number }[] = [];
 
-      Object.assign(checks.value[planId], rows[planId]);
-    });
+  async function fetchRange(from: string, to: string) {
+    if (from > to) return;
+    const owner = generation;
+    const started = ++version;
+    pendingReads.add(started);
+    try {
+      const rows = await get<ChecksByPlan>(`/checks?from=${from}&to=${to}`);
+      if (owner !== generation) return;
+      for (const planId of new Set([...Object.keys(checks.value), ...Object.keys(rows)])) {
+        const previous = checks.value[planId] ?? {};
+        const incoming = rows[planId] ?? {};
+        for (const day of new Set([...Object.keys(previous), ...Object.keys(incoming)])) {
+          if (day < from || day > to) continue;
+          const key = planId + '/' + day;
+          if (queues.has(key) || (lastWrite.get(key) ?? 0) > started) continue;
+          if (completed.some(range => range.version > started && range.from <= day && day <= range.to)) continue;
+          if (incoming[day]) (checks.value[planId] ??= {})[day] = incoming[day];
+          else delete previous[day];
+        }
+      }
+      completed.push({ from, to, version: started });
+    } finally {
+      pendingReads.delete(started);
+      const oldest = Math.min(...pendingReads);
+      completed = completed.filter(range => range.version > oldest);
+      for (const [key, revision] of lastWrite) if (revision < oldest) lastWrite.delete(key);
+    }
   }
 
   async function fetchMonth(year: number, month: number) {
@@ -42,66 +77,58 @@ export const useChecksStore = defineStore('checks', () => {
     if (!next.done) {
       return null;
     }
-    if (next.actualMinutes !== undefined) {
-      return next.actualMinutes;
-    }
-    if (previous?.actualMinutes != null) {
+    if (next.actualMinutes != null) return next.actualMinutes;
+    if (next.actualMinutes === undefined && previous?.actualMinutes != null) {
       return previous.actualMinutes;
     }
-    const plan = usePlansStore().plans.find((item) => item.id === planId);
+    const plan = plans.plans.find((item) => item.id === planId);
     return plan?.durationMinutes ?? null;
   }
 
-  async function setCheck(
-    planId: number,
-    dateKey: string,
-    next: { done: boolean; actualMinutes?: number | null },
-  ) {
-    const planKey = String(planId);
-    const previous = checks.value[planKey]?.[dateKey];
-
-    if (!checks.value[planKey]) {
-      checks.value[planKey] = {};
-    }
-
-    const optimisticActual = resolveOptimisticActual(planId, next, previous);
-    const optimistic: CheckDayState = next.done
-      ? {
-          done: true,
-          ...(optimisticActual !== undefined ? { actualMinutes: optimisticActual } : {}),
-        }
-      : { done: false, actualMinutes: null };
-
-    checks.value[planKey][dateKey] = optimistic;
-
-    const body: {
-      planId: number;
-      date: string;
-      done: boolean;
-      actualMinutes?: number | null;
-    } = {
-      planId,
-      date: dateKey,
-      done: next.done,
-    };
-    if (next.actualMinutes !== undefined) {
-      body.actualMinutes = next.actualMinutes;
-    }
-
+  async function drain(key: string, queue: CellQueue, planId: number, date: string) {
+    const cells = checks.value[planId];
     try {
-      const cell = await put<CheckDayState>('/checks', body);
-      checks.value[planKey][dateKey] = {
-        done: cell.done,
-        actualMinutes: cell.actualMinutes ?? null,
-      };
-    } catch (error) {
-      if (previous === undefined) {
-        delete checks.value[planKey][dateKey];
-      } else {
-        checks.value[planKey][dateKey] = previous;
+      while (queue.next) {
+        const next = queue.next;
+        queue.next = undefined;
+        try {
+          const cell = await put<CheckDayState>('/checks', { planId, date, ...next });
+          if (queues.get(key) !== queue) return;
+          queue.confirmed = { done: cell.done, actualMinutes: cell.actualMinutes ?? null };
+          if (!queue.next) cells[date] = queue.confirmed;
+        } catch (error) {
+          if (queues.get(key) !== queue) return;
+          if (queue.next) continue;
+          if (queue.confirmed) cells[date] = queue.confirmed;
+          else delete cells[date];
+          throw error;
+        }
       }
-      throw error;
+    } finally {
+      if (queues.get(key) === queue) {
+        queues.delete(key);
+        if (pendingReads.size) lastWrite.set(key, ++version);
+      }
     }
+  }
+
+  function setCheck(planId: number, date: string, next: Change): Promise<void> {
+    const key = planId + '/' + date;
+    const previous = checks.value[planId]?.[date];
+    checks.value[planId] ??= {};
+    checks.value[planId][date] = {
+      done: next.done,
+      actualMinutes: resolveOptimisticActual(planId, next, previous),
+    };
+    const active = queues.get(key);
+    if (active) {
+      active.next = next;
+      return active.running;
+    }
+    const queue: CellQueue = { confirmed: previous, next, running: Promise.resolve() };
+    queues.set(key, queue);
+    queue.running = drain(key, queue, planId, date);
+    return queue.running;
   }
 
   async function toggle(planId: number, dateKey: string) {
@@ -110,6 +137,11 @@ export const useChecksStore = defineStore('checks', () => {
   }
 
   function clear() {
+    generation++;
+    pendingReads.clear();
+    completed = [];
+    queues.clear();
+    lastWrite.clear();
     checks.value = {};
   }
 

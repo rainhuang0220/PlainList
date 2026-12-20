@@ -8,7 +8,7 @@ SUDO="${PLAINLIST_INSTALL_SUDO:-/usr/bin/sudo}"
 REQUIRE_AUTH="${PLAINLIST_INSTALL_REQUIRE_AUTH:-}"
 PASSWORD_STDIN="${PLAINLIST_INSTALL_PASSWORD_STDIN:-}"
 SKIP_LAUNCH="${PLAINLIST_INSTALL_SKIP_LAUNCH:-}"
-PRODUCT_VERSION="2.5.2"
+PRODUCT_VERSION="3.0.0"
 AUTH_TRIES=3
 USE_SUDO=""
 
@@ -121,8 +121,9 @@ if ! grep -q 'Sealed Resources version=' <<<"$info"; then
 fi
 
 exe="${DEST}/Contents/MacOS/PlainList"
-/usr/bin/pkill -f "$exe" 2>/dev/null || true
-sleep 0.5
+if [[ -e "$exe" ]] && /usr/sbin/lsof -t "$exe" >/dev/null 2>&1; then
+  fail "请先退出正在运行的 PlainList，再重新安装。未改动现有安装。"
+fi
 
 BACKUP=""
 if [[ -d "$DEST" ]]; then

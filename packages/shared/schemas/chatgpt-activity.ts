@@ -15,7 +15,12 @@ export const chatgptActivityReconcileSchema = z.object({
   dateTo: dateKeySchema.optional().nullable(),
 }).strict();
 
+const interruption = z.enum(['paused', 'disabled', 'unavailable', 'failed', 'partial']);
+export const syncStateSchema = z.union([interruption, z.enum(['processing', 'complete'])]);
+export type SyncState = z.infer<typeof syncStateSchema>;
+
 export const chatgptActivityProgressSchema = z.object({
+  syncState: z.enum(['processing', 'complete', 'partial']).optional(),
   checked: z.number().int().nonnegative(),
   changed: z.number().int().nonnegative(),
   skipped: z.number().int().nonnegative(),
@@ -24,7 +29,7 @@ export const chatgptActivityProgressSchema = z.object({
   bootstrapComplete: z.boolean().optional(),
   dateFrom: dateKeySchema.optional().nullable(),
   dateTo: dateKeySchema.optional().nullable(),
-}).strict();
+}).strict().or(z.object({ syncState: interruption }).strict());
 
 export type ChatgptActivityReconcileInput = z.infer<typeof chatgptActivityReconcileSchema>;
 export type ChatgptActivityProgressInput = z.infer<typeof chatgptActivityProgressSchema>;

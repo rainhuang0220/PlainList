@@ -1,11 +1,11 @@
 <template>
   <form class="ai-settings-form" @submit.prevent="save">
     <div class="settings-note">
-      {{ t('intake.settings_subtitle', '每人可填自己的 API Key（主流 BYOK 方案）。留空 Key 则使用服务端 apps/api/.env 里的默认配置。') }}
+      {{ t('intake.settings_subtitle', '快速填充只修改草稿，保存后生效。更换协议或接口地址时，请重新输入个人 API Key。') }}
     </div>
 
     <div v-if="loading" class="settings-status">{{ t('app.loader', '加载中…') }}</div>
-    <template v-else>
+    <fieldset v-else class="settings-fields" :disabled="saving || testing">
       <div class="settings-effective">
         {{ t('intake.settings_effective', '当前生效') }}：
         <strong>{{ effectiveLabel }}</strong>
@@ -17,15 +17,18 @@
           <strong>{{ weeklyRuntimeLabel }}</strong>
         </div>
         <div>
-          <span>ChatGPT 活动处理</span>
-          <strong>本地规则处理</strong>
+          <span>最近一次活动日志</span>
+          <strong>{{ lastMethod }}</strong>
         </div>
       </div>
 
       <div class="settings-presets">
         <span class="settings-presets-label">{{ t('intake.settings_presets', '快速填充') }}</span>
-        <button type="button" class="settings-preset-btn" @click="applyQwenPreset" :disabled="applyingPreset">
+        <button type="button" class="settings-preset-btn" @click="applyQwenPreset">
           {{ t('intake.settings_presets_qwen', '通义千问 qwen3.7-plus') }}
+        </button>
+        <button v-if="view?.serverPreset" type="button" class="settings-preset-btn" @click="applyServerDefault">
+          {{ t('intake.settings_server_preset', '服务端预设') }}
         </button>
       </div>
 
@@ -74,7 +77,10 @@
           autocomplete="off"
           :placeholder="apiKeyPlaceholder"
         />
-        <small v-if="view?.apiKeyPreview" class="settings-hint">
+        <small v-if="useServerDefault && !form.apiKey" class="settings-hint">
+          {{ t('intake.settings_preset_draft', '保存后将使用服务端预设，替换个人配置。') }}
+        </small>
+        <small v-else-if="canKeepKey && view?.apiKeyPreview" class="settings-hint">
           {{ t('intake.settings_saved_key', '已保存') }}: {{ view.apiKeyPreview }}
         </small>
       </label>
@@ -107,13 +113,15 @@
           {{ saving ? t('intake.settings_saving', '保存中…') : t('plan.add_save', '保存') }}
         </button>
       </div>
-    </template>
+    </fieldset>
   </form>
 </template>
 
 <script setup lang="ts">
-import type { AiConnectionTestResult, AiProvider, AiUserSettingsView, AiUserSettingsViewWithKey } from '@plainlist/shared';
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
+import type { AiConnectionTestResult, AiProvider, AiUserSettings, AiUserSettingsView } from '@plainlist/shared';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { processingLabel } from '@/features/chatgpt-activity/processingLabel';
+import type { ChatgptActivityConnectionView } from '@plainlist/shared';
 import { formatWeeklyRuntimeLabel } from '@/features/ai-settings/formatWeeklyRuntime';
 import { useApi } from '@/shared/api/useApi';
 import { useI18nStore } from '@/shared/i18n/useI18nStore';
@@ -121,11 +129,11 @@ import { useI18nStore } from '@/shared/i18n/useI18nStore';
 const i18n = useI18nStore();
 const { del, get, post, put } = useApi();
 
+const lastMethod = ref(processingLabel());
 const loading = ref(true);
 const saving = ref(false);
 const testing = ref(false);
-const applyingPreset = ref(false);
-const showApiKey = ref(true);
+const useServerDefault = ref(false);
 const saved = ref(false);
 const error = ref('');
 const testMessage = ref('');
@@ -144,6 +152,12 @@ const form = reactive({
   anthropicVersion: '2023-06-01',
 });
 
+// Never keep an extra copy of a typed API key.
+const baseline = ref({ ...form });
+const dirty = computed(() => useServerDefault.value ||
+  (Object.keys(form) as Array<keyof typeof form>).some(key => form[key] !== baseline.value[key]));
+defineExpose({ dirty, saving });
+
 function t(key: string, fallback: string, params?: Record<string, string | number>) {
   return i18n.t(key, fallback, params);
 }
@@ -151,14 +165,23 @@ function t(key: string, fallback: string, params?: Record<string, string | numbe
 const effectiveLabel = computed(() => {
   const source = view.value?.effectiveSource ?? 'none';
   if (source === 'user') return t('intake.settings_source_user', '你的个人 Key');
-  if (source === 'server') return t('intake.settings_source_server', '服务端 .env 默认');
+  if (source === 'server') return t('intake.settings_source_server', '服务端默认配置');
   return t('intake.settings_source_none', '未配置');
 });
 
 const weeklyRuntimeLabel = computed(() => formatWeeklyRuntimeLabel(view.value));
 
+const canKeepKey = computed(() => {
+  const current = view.value;
+  return current?.apiKeyConfigured && current.provider === form.provider
+    && current.baseUrl.replace(/\/+$/, '') === form.baseUrl.replace(/\/+$/, '');
+});
+
 const apiKeyPlaceholder = computed(() => {
-  if (view.value?.apiKeyConfigured) {
+  if (useServerDefault.value || (canKeepKey.value && view.value?.effectiveSource === 'server')) {
+    return t('intake.settings_key_server', '留空则使用服务端配置');
+  }
+  if (canKeepKey.value) {
     return t('intake.settings_key_keep', '留空则保持已保存的 Key');
   }
   return 'sk-...';
@@ -171,35 +194,44 @@ const providerHint = computed(() => {
   return '通义千问 qwen3.7-plus（推荐）：Base URL 填 https://dashscope.aliyuncs.com/compatible-mode/v1 ，模型 qwen3.7-plus。DashScope 兼容 OpenAI 协议，可直接使用 OpenAI SDK。';
 });
 
+watch([() => form.provider, () => form.baseUrl], () => {
+  form.apiKey = '';
+  useServerDefault.value = false;
+}, { flush: 'sync' });
+
+function clearFeedback() {
+  saved.value = false;
+  error.value = '';
+  testMessage.value = '';
+}
+
+watch(form, clearFeedback, { flush: 'sync' });
+
 function applyQwenPreset() {
+  clearFeedback();
   form.provider = 'openai';
   form.baseUrl = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
   form.model = 'qwen3.7-plus';
   form.intakeModel = 'qwen3.7-plus';
   form.timeoutMs = 60000;
-  void applyServerDefault();
 }
 
-async function applyServerDefault() {
-  applyingPreset.value = true;
-  saved.value = false;
-  error.value = '';
-  testMessage.value = '';
-  try {
-    const next = await post<AiUserSettingsViewWithKey>('/ai-intake/settings/apply-default', {});
-    applyView(next);
-    // apply-default 接口一次性返回真实 Key，演示时直接显示在输入框里
-    form.apiKey = next.apiKey ?? '';
-    saved.value = true;
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : 'apply default failed';
-  } finally {
-    applyingPreset.value = false;
-  }
+function applyServerDefault() {
+  const preset = view.value?.serverPreset;
+  if (!preset) return;
+  clearFeedback();
+  fillDraft(preset);
+  useServerDefault.value = true;
 }
 
 function applyView(next: AiUserSettingsView) {
   view.value = next;
+  fillDraft(next);
+  baseline.value = { ...form };
+  useServerDefault.value = false;
+}
+
+function fillDraft(next: Omit<AiUserSettings, 'apiKey'>) {
   form.provider = next.provider;
   form.baseUrl = next.baseUrl;
   form.model = next.model;
@@ -237,6 +269,7 @@ function settingsPayload(testTarget: 'deep' | 'intake' = 'deep') {
     model: form.model,
     intakeModel: form.intakeModel,
     apiKey: form.apiKey,
+    useServerDefault: useServerDefault.value && !form.apiKey.trim(),
     timeoutMs: form.timeoutMs,
     anthropicVersion: form.provider === 'anthropic' ? form.anthropicVersion : undefined,
     testTarget,
@@ -245,9 +278,7 @@ function settingsPayload(testTarget: 'deep' | 'intake' = 'deep') {
 
 async function runConnectionTest(testTarget: 'deep' | 'intake' = 'deep') {
   testing.value = true;
-  saved.value = false;
-  error.value = '';
-  testMessage.value = '';
+  clearFeedback();
   testOk.value = false;
 
   try {
@@ -261,7 +292,7 @@ async function runConnectionTest(testTarget: 'deep' | 'intake' = 'deep') {
         latency: String(result.latencyMs),
         source: result.source === 'user'
           ? t('intake.settings_source_user', '你的个人 Key')
-          : t('intake.settings_source_server', '服务端 .env 默认'),
+          : t('intake.settings_source_server', '服务端默认配置'),
       },
     );
   } catch (err) {
@@ -277,9 +308,7 @@ async function runConnectionTest(testTarget: 'deep' | 'intake' = 'deep') {
 
 async function save() {
   saving.value = true;
-  saved.value = false;
-  error.value = '';
-  testMessage.value = '';
+  clearFeedback();
   try {
     applyView(await put<AiUserSettingsView>('/ai-intake/settings', settingsPayload()));
     saved.value = true;
@@ -292,7 +321,7 @@ async function save() {
 
 async function resetToServer() {
   saving.value = true;
-  error.value = '';
+  clearFeedback();
   try {
     applyView(await del<AiUserSettingsView>('/ai-intake/settings'));
     saved.value = true;
@@ -306,6 +335,9 @@ async function resetToServer() {
 onMounted(() => {
   mounted = true;
   void load();
+  void get<ChatgptActivityConnectionView>('/chatgpt-activity/connection', loadController?.signal)
+    .then(value => { if (mounted) lastMethod.value = processingLabel(value.lastActivityMethod); })
+    .catch(() => {});
 });
 
 onUnmounted(() => {
@@ -319,6 +351,13 @@ onUnmounted(() => {
   max-width: 520px;
   width: 100%;
   min-width: 0;
+}
+
+.settings-fields {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  margin: 0;
 }
 
 .settings-note {
@@ -432,37 +471,6 @@ onUnmounted(() => {
   letter-spacing: normal;
   text-transform: none;
   color: var(--muted);
-}
-
-.settings-key-row {
-  display: flex;
-  align-items: stretch;
-  gap: 6px;
-}
-
-.settings-key-input {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-family: var(--mono);
-  font-size: 13px;
-}
-
-.settings-key-toggle {
-  flex: 0 0 auto;
-  padding: 0 10px;
-  border: 1px solid var(--faint);
-  background: var(--faint2);
-  color: var(--mid);
-  font-size: 11px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  cursor: pointer;
-  border-radius: var(--r);
-}
-
-.settings-key-toggle:hover {
-  color: var(--dark);
-  border-color: var(--mid);
 }
 
 .settings-error {

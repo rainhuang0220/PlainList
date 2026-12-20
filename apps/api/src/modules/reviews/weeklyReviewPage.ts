@@ -167,3 +167,24 @@ export function mergeClosedWeeklyHistory(input: {
     .sort((left, right) => right.weekStart.localeCompare(left.weekStart))
     .slice(0, input.limit ?? 24);
 }
+
+type DiaryWeek = { weekStart: string; weekEnd: string };
+
+export async function completeClosedHistory(
+  input: Parameters<typeof mergeClosedWeeklyHistory>[0],
+  groups: DiaryWeek[],
+  compose: (week: DiaryWeek) => Promise<ClosedHistoryWeek | null>,
+) {
+  const limit = input.limit ?? 24;
+  const firstFull = firstFullClosedWeekStart(input.historicalStart);
+  let result = mergeClosedWeeklyHistory(input);
+  for (const group of [...groups].sort((a, b) => b.weekStart.localeCompare(a.weekStart))) {
+    if (group.weekStart < firstFull) break;
+    if (input.asOf < closedWeekReviewAsOf(group.weekEnd)) continue;
+    if (result.length === limit && result[limit - 1].weekStart >= group.weekStart) break;
+    if (result.some(week => week.weekStart === group.weekStart)) continue;
+    const extra = await compose(group);
+    if (extra) result = mergeClosedWeeklyHistory({ ...input, snapshots: result, fromDiaries: [extra] });
+  }
+  return result;
+}

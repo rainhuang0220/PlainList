@@ -1,7 +1,7 @@
 import { Router } from 'express';
-import { ZodError } from 'zod';
+import { z, ZodError } from 'zod';
 import { authMiddleware, type AuthRequest } from '../../middleware/auth';
-import { listReviews, upsertReview } from './service';
+import { listReviewEntries, listReviewIndex, listReviews, upsertReview } from './service';
 import { attachWeeklyReviewPage, getCurrentWeeklyReviewSnapshot, listClosedWeeklyHistory } from './weeklyReviewSnapshot';
 
 function respondError(error: unknown, res: any): void {
@@ -20,7 +20,19 @@ reviewsRouter.use(authMiddleware);
 
 reviewsRouter.get('/', async (req, res) => {
   try {
-    res.json(await listReviews((req as AuthRequest).user, req.query));
+    const read = req.query.versioned === '1' ? listReviewEntries : listReviews;
+    res.set('Cache-Control', 'private, no-store');
+    res.json(await read((req as AuthRequest).user, req.query));
+  } catch (error) {
+    respondError(error, res);
+  }
+});
+
+// Keep diary search terms out of URLs, browser history and access logs.
+reviewsRouter.post('/index', async (req, res) => {
+  try {
+    res.set('Cache-Control', 'private, no-store');
+    res.json(await listReviewIndex((req as AuthRequest).user, req.body));
   } catch (error) {
     respondError(error, res);
   }
@@ -38,7 +50,8 @@ reviewsRouter.get('/weekly-summary', async (req, res) => {
 
 reviewsRouter.get('/weekly-history', async (req, res) => {
   try {
-    res.json(await listClosedWeeklyHistory((req as AuthRequest).user));
+    const limit = z.coerce.number().int().min(1).max(52).optional().parse(req.query.limit);
+    res.json(await listClosedWeeklyHistory((req as AuthRequest).user, limit));
   } catch (error) {
     respondError(error, res);
   }
@@ -46,8 +59,7 @@ reviewsRouter.get('/weekly-history', async (req, res) => {
 
 reviewsRouter.put('/:date', async (req, res) => {
   try {
-    await upsertReview((req as unknown as AuthRequest).user, req.params, req.body);
-    res.json({ ok: true });
+    res.json(await upsertReview((req as unknown as AuthRequest).user, req.params, req.body));
   } catch (error) {
     respondError(error, res);
   }

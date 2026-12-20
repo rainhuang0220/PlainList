@@ -18,3 +18,11 @@ describe('isPlanVisibleOnDate', () => {
     expect(isPlanVisibleOnDate({ type: 'todo', scheduledDate: '2026-06-01' }, '2026-07-03')).toBe(false);
   });
 });
+
+it('preserves historical days of a stopped habit and excludes the stop date', () => {
+  const plan = { type: 'habit' as const, visibleFrom: '2026-07-03', stoppedFrom: '2026-08-01' };
+  expect(isPlanVisibleOnDate(plan, '2026-07-02')).toBe(false);
+  expect(isPlanVisibleOnDate(plan, '2026-07-31')).toBe(true);
+  expect(isPlanVisibleOnDate(plan, '2026-08-01')).toBe(false);
+  expect(isPlanVisibleOnDate(plan, '2027-01-01')).toBe(false);
+});

@@ -1,4 +1,5 @@
 import { isPlanVisibleOnDate } from '../plans/visibility';
+import { dateKeySchema } from '../schemas/plans';
 import type { ChecksByPlan, DurationChartPrefs, PlanRecord } from '../types';
 import { effectiveMinutes } from './effectiveMinutes';
 
@@ -28,68 +29,67 @@ export interface AggregateDurationStatsResult {
   totalHours: number;
 }
 
-function* iterateDateKeys(from: string, to: string): Generator<string> {
-  const current = new Date(`${from}T00:00:00`);
-  const end = new Date(`${to}T00:00:00`);
-
-  while (current <= end) {
-    const year = current.getFullYear();
-    const month = String(current.getMonth() + 1).padStart(2, '0');
-    const day = String(current.getDate()).padStart(2, '0');
-    yield `${year}-${month}-${day}`;
-    current.setDate(current.getDate() + 1);
-  }
+export interface DurationTotals {
+  plans: PlanRecord[];
+  minutesByPlanId: ReadonlyMap<number, number>;
+  habitCounts: HabitCountRow[];
 }
 
 function minutesToHours(minutes: number): number {
   return Math.round((minutes / 60) * 10) / 10;
 }
 
-export function aggregateDurationStats({
+export function aggregateDurationStats(input: AggregateDurationStatsInput): AggregateDurationStatsResult {
+  return applyDurationPrefs(collectDurationTotals(input), input.prefs);
+}
+
+// The hours chart and habit counts share one pass over the existing check keys.
+// A preference change only reshapes the chart, without reading checks again.
+export function collectDurationTotals({
   plans,
   checks,
   from,
   to,
-  prefs,
-}: AggregateDurationStatsInput): AggregateDurationStatsResult {
-  const hidden = new Set(prefs.hiddenPlanIds);
-  const mergedPlanIds = new Set(prefs.merges.flatMap((merge) => merge.planIds));
+}: Omit<AggregateDurationStatsInput, 'prefs'>): DurationTotals {
   const minutesByPlanId = new Map<number, number>();
   const habitCounts: HabitCountRow[] = [];
+  const validDays = new Set<string>();
 
   for (const plan of plans) {
-    if (hidden.has(plan.id)) {
-      continue;
-    }
-
-    const planKey = String(plan.id);
+    const byDay = checks[String(plan.id)];
+    if (!byDay) continue;
     let habitDoneDays = 0;
-
-    for (const dateKey of iterateDateKeys(from, to)) {
-      if (!isPlanVisibleOnDate(plan, dateKey)) {
-        continue;
+    let minutes = 0;
+    // Check records have only date keys. Listing their names avoids asking a
+    // reactive proxy for the property descriptor of every day in a dense year.
+    for (const dateKey of Object.getOwnPropertyNames(byDay)) {
+      if (dateKey < from || dateKey > to || !isPlanVisibleOnDate(plan, dateKey)) continue;
+      const cell = byDay[dateKey];
+      if (!cell?.done) continue;
+      // Don't count a corrupt cached date which the old calendar walk would skip.
+      if (!validDays.has(dateKey)) {
+        if (!dateKeySchema.safeParse(dateKey).success) continue;
+        validDays.add(dateKey);
       }
-
-      const cell = checks[planKey]?.[dateKey];
-      if (!cell?.done) {
-        continue;
-      }
-
-      if (plan.type === 'habit') {
-        habitDoneDays += 1;
-      }
-
-      const minutes = effectiveMinutes(plan, cell);
-      if (minutes != null) {
-        minutesByPlanId.set(plan.id, (minutesByPlanId.get(plan.id) ?? 0) + minutes);
-      }
+      if (plan.type === 'habit') habitDoneDays += 1;
+      minutes += effectiveMinutes(plan, cell) ?? 0;
     }
-
-    if (plan.type === 'habit' && habitDoneDays > 0) {
+    if (minutes > 0) minutesByPlanId.set(plan.id, minutes);
+    if (habitDoneDays > 0) {
       habitCounts.push({ planId: plan.id, name: plan.name, count: habitDoneDays });
     }
   }
+  habitCounts.sort((left, right) => right.count - left.count);
+  return { plans, minutesByPlanId, habitCounts };
+}
 
+export function applyDurationPrefs(
+  totals: DurationTotals,
+  prefs: DurationChartPrefs,
+): AggregateDurationStatsResult {
+  const { plans, minutesByPlanId } = totals;
+  const hidden = new Set(prefs.hiddenPlanIds);
+  const habitCounts = totals.habitCounts.filter(row => !hidden.has(row.planId));
   const hourRows: HourRow[] = [];
   const includedPlanIds = new Set<number>();
 
@@ -115,7 +115,7 @@ export function aggregateDurationStats({
   }
 
   for (const plan of plans) {
-    if (hidden.has(plan.id) || mergedPlanIds.has(plan.id) || includedPlanIds.has(plan.id)) {
+    if (hidden.has(plan.id) || includedPlanIds.has(plan.id)) {
       continue;
     }
 
@@ -130,7 +130,6 @@ export function aggregateDurationStats({
   }
 
   hourRows.sort((left, right) => right.hours - left.hours);
-  habitCounts.sort((left, right) => right.count - left.count);
 
   let totalMinutes = 0;
   for (const planId of new Set(hourRows.flatMap((row) => row.planIds))) {

@@ -56,3 +56,4 @@ logs/
 apps/web/.electron-stage/
 apps/web/release/
 release/
+/.release-artifacts/

@@ -1,3 +1,4 @@
+import { timeSchema, dateKeySchema } from '@plainlist/shared';
 import type { ReminderPlanLike, ReminderScheduleItem } from './types';
 
 const NOTIFICATION_ID_OFFSET = 100_000;
@@ -9,17 +10,14 @@ export function buildReminderSchedules(
   const items: ReminderScheduleItem[] = [];
 
   for (const plan of plans) {
-    if (plan.type !== 'todo' || !plan.scheduledDate) continue;
-    const match = /^(\d{2}):(\d{2})$/.exec(plan.time);
-    if (!match) continue;
-
+    if (plan.type !== 'todo' || plan.done || !plan.scheduledDate
+      || !dateKeySchema.safeParse(plan.scheduledDate).success || !timeSchema.safeParse(plan.time).success
+      || !Number.isSafeInteger(plan.id) || plan.id <= 0 || plan.id > 2147483647 - NOTIFICATION_ID_OFFSET) continue;
     const [year, month, day] = plan.scheduledDate.split('-').map(Number);
-    const hour = Number(match[1]);
-    const minute = Number(match[2]);
-    if (!year || !month || !day) continue;
-
+    const [hour, minute] = plan.time.split(':').map(Number);
     const at = new Date(year, month - 1, day, hour, minute, 0, 0);
-    if (at.getTime() <= now.getTime()) continue;
+    if (at.getDate() !== day || at.getHours() !== hour || at.getMinutes() !== minute
+      || at.getTime() <= now.getTime()) continue;
 
     items.push({
       id: NOTIFICATION_ID_OFFSET + plan.id,

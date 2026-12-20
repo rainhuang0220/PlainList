@@ -1,7 +1,13 @@
-import type { AuthenticatedUser, CheckDayState, ChecksByPlan } from '@plainlist/shared';
-import { batchChecksSchema, checksQuerySchema, checkUpsertSchema } from '@plainlist/shared';
+import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
+import type { AuthenticatedUser, CheckDayState, ChecksByPlan, PlanType } from '@plainlist/shared';
+import { batchChecksSchema, checksQuerySchema, checkUpsertSchema, createReviewClock, isPlanVisibleOnDate } from '@plainlist/shared';
 import { getMonthRange, getPreviousMonth, toDateKey } from '@plainlist/shared';
 import { pool } from '../../db/pool';
+import { env } from '../../config/env';
+import { withTransaction } from '../../db/transaction';
+import { invalidateReviewDates } from '../reviews/invalidateReviewDates';
+
+const clock = createReviewClock({ timezone: env.APP_TIME_ZONE });
 
 function serviceError(status: number, message: string): Error & { status: number } {
   return Object.assign(new Error(message), { status });
@@ -23,7 +29,8 @@ export async function listChecks(user: AuthenticatedUser, query: unknown): Promi
     `SELECT c.plan_id, c.check_date, c.done, c.actual_minutes
      FROM checks c
      INNER JOIN plans p ON p.id = c.plan_id
-     WHERE p.user_id = ? AND c.check_date BETWEEN ? AND ?
+     WHERE p.user_id = ? AND p.deleted_at IS NULL AND c.check_date BETWEEN ? AND ?
+       AND (p.stopped_from IS NULL OR c.check_date < p.stopped_from)
      ORDER BY c.check_date`,
     [user.id, range.from, range.to],
   );
@@ -56,38 +63,41 @@ export async function listChecks(user: AuthenticatedUser, query: unknown): Promi
   }, {});
 }
 
-async function ensurePlanOwnership(user: AuthenticatedUser, planIds: number[]): Promise<void> {
-  if (planIds.length === 0) {
-    return;
-  }
-
-  const [rows] = await pool.query('SELECT id FROM plans WHERE user_id = ? AND id IN (?)', [user.id, planIds]);
-  const owned = new Set(Array.isArray(rows) ? rows.map((row) => Number((row as { id: number }).id)) : []);
-
-  if (planIds.some((planId) => !owned.has(planId))) {
-    throw serviceError(403, 'some plans not owned by you');
-  }
+interface CheckPlan extends RowDataPacket {
+  id: number;
+  type: PlanType;
+  duration_minutes: number | null;
+  scheduled_date: string | null;
+  visible_from: string;
+  stopped_from: string | null;
 }
 
-async function loadPlanDurations(planIds: number[]): Promise<Map<number, number | null>> {
-  const durations = new Map<number, number | null>();
-  if (planIds.length === 0) {
-    return durations;
-  }
+type CheckInput = ReturnType<typeof checkUpsertSchema.parse>;
 
-  const [rows] = await pool.query(
-    'SELECT id, duration_minutes FROM plans WHERE id IN (?)',
-    [planIds],
+// Lock the owning plans first. Stop, trash and AI replace also take these
+// locks, so a late write cannot land on a plan after it disappears.
+async function lockCheckPlans(db: PoolConnection, userId: number, checks: CheckInput[]) {
+  const ids = [...new Set(checks.map(c => c.planId))];
+  const [rows] = await db.query<CheckPlan[]>(
+    `SELECT p.id, p.type, p.duration_minutes, p.scheduled_date, p.stopped_from,
+            DATE_FORMAT(LEAST(DATE(p.created_at), COALESCE((
+              SELECT MIN(c.check_date) FROM checks c WHERE c.plan_id = p.id
+            ), DATE(p.created_at))), '%Y-%m-%d') AS visible_from
+     FROM plans p WHERE p.user_id = ? AND p.id IN (?) AND p.deleted_at IS NULL
+     ORDER BY p.id FOR UPDATE`,
+    [userId, ids],
   );
-
-  if (Array.isArray(rows)) {
-    for (const row of rows) {
-      const record = row as { id: number; duration_minutes: number | null };
-      durations.set(Number(record.id), record.duration_minutes ?? null);
-    }
+  const plans = new Map(rows.map(row => [row.id, row]));
+  const today = clock.currentDateKey();
+  for (const item of checks) {
+    const row = plans.get(item.planId);
+    if (!row) throw serviceError(403, '计划不可用，请刷新后重试。');
+    if (item.date > today || !isPlanVisibleOnDate({
+      type: row.type, scheduledDate: row.scheduled_date,
+      visibleFrom: row.visible_from, stoppedFrom: row.stopped_from,
+    }, item.date)) throw serviceError(409, '该日期不在计划可打卡范围内。');
   }
-
-  return durations;
+  return plans;
 }
 
 function checkCellKey(planId: number, date: string): string {
@@ -95,6 +105,7 @@ function checkCellKey(planId: number, date: string): string {
 }
 
 async function loadExistingActualMinutes(
+  db: PoolConnection,
   cells: Array<{ planId: number; date: string }>,
 ): Promise<Map<string, number | null>> {
   const existing = new Map<string, number | null>();
@@ -103,10 +114,10 @@ async function loadExistingActualMinutes(
   }
 
   const placeholders = cells.map(() => '(?, ?)').join(', ');
-  const [rows] = await pool.query(
+  const [rows] = await db.query(
     `SELECT plan_id, check_date, actual_minutes
      FROM checks
-     WHERE (plan_id, check_date) IN (${placeholders})`,
+     WHERE (plan_id, check_date) IN (${placeholders}) FOR UPDATE`,
     cells.flatMap((cell) => [cell.planId, cell.date]),
   );
 
@@ -155,56 +166,35 @@ export function resolveActualMinutes(
   return planDurationMinutes ?? null;
 }
 
+async function writeChecks(userId: number, checks: CheckInput[]) {
+  return withTransaction(async db => {
+    const plans = await lockCheckPlans(db, userId, checks);
+    const existing = await loadExistingActualMinutes(db, checks);
+    const cells = checks.map(item => {
+      const key = checkCellKey(item.planId, item.date);
+      const actualMinutes = resolveActualMinutes(
+        item.done, item.actualMinutes, plans.get(item.planId)?.duration_minutes, existing.get(key),
+      );
+      existing.set(key, actualMinutes);
+      return { done: item.done, actualMinutes };
+    });
+    const placeholders = cells.map(() => '(?, ?, ?, ?)').join(', ');
+    await db.query(
+      `INSERT INTO checks (plan_id, check_date, done, actual_minutes) VALUES ${placeholders}
+       ON DUPLICATE KEY UPDATE done = VALUES(done), actual_minutes = VALUES(actual_minutes)`,
+      checks.flatMap((item, i) => [item.planId, item.date, item.done ? 1 : 0, cells[i].actualMinutes]),
+    );
+    await invalidateReviewDates(db, userId, [...new Set(checks.map(c => c.date))]);
+    return cells;
+  });
+}
+
 export async function upsertCheck(user: AuthenticatedUser, payload: unknown): Promise<CheckDayState> {
-  const input = checkUpsertSchema.parse(payload);
-  await ensurePlanOwnership(user, [input.planId]);
-
-  const durations = await loadPlanDurations([input.planId]);
-  const existing = await loadExistingActualMinutes([{ planId: input.planId, date: input.date }]);
-  const actualMinutes = resolveActualMinutes(
-    input.done,
-    input.actualMinutes,
-    durations.get(input.planId),
-    existing.get(checkCellKey(input.planId, input.date)),
-  );
-
-  await pool.query(
-    `INSERT INTO checks (plan_id, check_date, done, actual_minutes) VALUES (?, ?, ?, ?)
-     ON DUPLICATE KEY UPDATE done = VALUES(done), actual_minutes = VALUES(actual_minutes)`,
-    [input.planId, input.date, input.done ? 1 : 0, actualMinutes],
-  );
-
-  return { done: input.done, actualMinutes };
+  const [cell] = await writeChecks(user.id, [checkUpsertSchema.parse(payload)]);
+  return cell;
 }
 
 export async function upsertChecksBatch(user: AuthenticatedUser, payload: unknown): Promise<number> {
   const input = batchChecksSchema.parse(payload);
-  const planIds = [...new Set(input.checks.map((item) => item.planId))];
-  await ensurePlanOwnership(user, planIds);
-
-  const durations = await loadPlanDurations(planIds);
-  const existing = await loadExistingActualMinutes(
-    input.checks.map((item) => ({ planId: item.planId, date: item.date })),
-  );
-  const values = input.checks.map((item) => [
-    item.planId,
-    item.date,
-    item.done ? 1 : 0,
-    resolveActualMinutes(
-      item.done,
-      item.actualMinutes,
-      durations.get(item.planId),
-      existing.get(checkCellKey(item.planId, item.date)),
-    ),
-  ]);
-  if (values.length > 0) {
-    const placeholders = values.map(() => '(?, ?, ?, ?)').join(', ');
-    await pool.query(
-      `INSERT INTO checks (plan_id, check_date, done, actual_minutes) VALUES ${placeholders}
-       ON DUPLICATE KEY UPDATE done = VALUES(done), actual_minutes = VALUES(actual_minutes)`,
-      values.flat(),
-    );
-  }
-
-  return values.length;
+  return (await writeChecks(user.id, input.checks)).length;
 }

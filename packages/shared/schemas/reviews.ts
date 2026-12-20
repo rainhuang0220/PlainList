@@ -1,9 +1,10 @@
 import { z } from 'zod';
+import { dateKeySchema } from './plans';
 
 const nonEmptyText = z.string().trim().min(1).max(2000);
 
 export const weeklySummaryWeekStartSchema = z.object({
-  weekStart: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  weekStart: dateKeySchema,
 });
 
 export const weeklySummaryContentSchema = z.object({

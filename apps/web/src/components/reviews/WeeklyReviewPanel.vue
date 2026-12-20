@@ -84,7 +84,8 @@ function t(key: string, fallback: string) {
 
 const page = computed<WeeklyReviewPage | null>(() => props.result?.page ?? null);
 const trueEmpty = computed(() => (
-  page.value ? Boolean(page.value.trueEmpty) : Boolean(props.result && !props.result.content && props.result.notice === 'no_data')
+  page.value ? Boolean(page.value.trueEmpty) : Boolean(props.result && !props.result.content
+    && (props.result.notice === 'no_data' || props.result.status === 'no_data'))
 ));
 const isMonday = computed(() => Boolean(page.value?.isMonday));
 const plans = computed(() => page.value?.currentPlans ?? []);
@@ -125,13 +126,13 @@ function formatRange(start?: string, end?: string) {
 
 const previousRange = computed(() => formatRange(previous.value?.weekStart, previous.value?.weekEnd));
 const previousMissingCopy = computed(() => {
+  if (page.value?.previousWeekState === 'first_week' && !page.value.hasPriorHistory) {
+    return t('week.page.previous_missing', '这是你的第一个自然周，还没有上周回顾。');
+  }
   if (page.value?.previousWeekState === 'preparing') {
     return t('week.page.previous_preparing', '上周回顾正在准备');
   }
-  if (page.value?.hasPriorHistory) {
-    return t('week.page.previous_preparing', '上周回顾正在准备');
-  }
-  return t('week.page.previous_missing', '这是你的第一个自然周，还没有上周回顾。');
+  return t('week.page.previous_unavailable', '暂时没有可展示的上周回顾。');
 });
 const currentRange = computed(() => {
   if (isMonday.value) return '';
@@ -151,7 +152,13 @@ const runtimeLabel = computed(() => {
   const weekly = runtime.weeklySource === 'none' || !runtime.weeklyModel
     ? t('week.runtime.weekly_none', '周进展回顾 · 未配置')
     : t('week.runtime.weekly', `周进展回顾 · ${runtime.weeklyProvider} · ${runtime.weeklyModel}${runtime.weeklyHost ? ` · ${runtime.weeklyHost}` : ''}`);
-  const activity = t('week.runtime.activity', 'ChatGPT 活动处理 · 本地规则处理');
+  const method = {
+    deterministic_local: '规则处理',
+    model: '模型处理',
+    model_fallback: '模型调用后回退到规则处理',
+    unknown: '处理方式暂不可用',
+  }[runtime.activityMethod] ?? '处理方式暂不可用';
+  const activity = `最近一次 ChatGPT 日志 · ${method}`;
   return `${weekly}  /  ${activity}`;
 });
 </script>

@@ -61,6 +61,7 @@ if [[ -z "${ANDROID_HOME:-}" && -z "${ANDROID_SDK_ROOT:-}" ]]; then
   fi
 fi
 
+BUILD_COMMIT="$(node "${ROOT_DIR}/scripts/release.mjs" begin)"
 echo "[android-release] API_BASE=$API_BASE VERSION=$VERSION"
 cd "$ROOT_DIR"
 npm run build:shared
@@ -75,5 +76,6 @@ APK_SRC="${WEB_DIR}/android/app/build/outputs/apk/release/app-release.apk"
 mkdir -p "$OUT_DIR"
 APK_DST="${OUT_DIR}/PlainList-${VERSION}-android.apk"
 cp "$APK_SRC" "$APK_DST"
+node "${ROOT_DIR}/scripts/release.mjs" record-android "$BUILD_COMMIT"
 shasum -a 256 "$APK_DST" | tee "${OUT_DIR}/PlainList-${VERSION}-android.apk.sha256"
 echo "[android-release] wrote $APK_DST"

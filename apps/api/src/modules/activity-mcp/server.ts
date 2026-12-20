@@ -108,7 +108,7 @@ export function createActivityMcpServer(
 
   server.registerTool('get_week_context', {
     title: 'Get compact week context',
-    description: 'Read one week of persisted compact intelligence, active goals, and only necessary compact daily fallback. This does not run an AI model.',
+    description: 'Read one week of persisted compact intelligence, goals active in that week, and only necessary compact daily fallback. This does not run an AI model.',
     inputSchema: weekInputSchema,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async ({ weekStart }) => {

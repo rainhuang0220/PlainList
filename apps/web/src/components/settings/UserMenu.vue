@@ -2,7 +2,7 @@
   <div ref="rootEl" class="user-menu">
     <button
       type="button"
-      class="user-menu-trigger"
+      class="user-menu-trigger" :aria-label="username + ' 账户菜单'"
       :class="{ open: menuOpen }"
       :aria-expanded="menuOpen"
       @click="toggleMenu"
@@ -30,6 +30,8 @@
         <button type="button" class="user-menu-item" @click="openSettings('ai-journal')">
           周度洞察
         </button>
+        <button v-for="widget in widgets" :key="widget.id" class="user-menu-item user-widget" type="button"
+                @click="closeMenu(); emit('widget', widget.id)">{{ widget.name }}</button>
         <div class="user-menu-divider" />
         <button type="button" class="user-menu-item user-menu-item-danger" @click="emit('logout')">
           {{ t('nav.lock', '锁定') }}
@@ -45,9 +47,11 @@ import { useI18nStore } from '@/shared/i18n/useI18nStore';
 
 const props = defineProps<{
   username: string;
+  widgets?: { id: string; name: string }[];
 }>();
 
 const emit = defineEmits<{
+  widget: [id: string];
   logout: [];
   openSettings: [section: 'account' | 'ai' | 'profile' | 'ai-journal'];
 }>();
@@ -71,6 +75,7 @@ function closeMenu() {
 }
 
 function openSettings(section: 'account' | 'ai' | 'profile' | 'ai-journal') {
+  rootEl.value?.querySelector<HTMLElement>('.user-menu-trigger')?.focus({ preventScroll: true });
   closeMenu();
   emit('openSettings', section);
 }
@@ -232,5 +237,12 @@ onUnmounted(() => {
 .user-menu-pop-leave-to {
   opacity: 0;
   transform: translateY(-4px);
+}
+.user-widget, .user-menu-dropdown-user { overflow-wrap: anywhere; white-space: normal; }
+.user-menu-dropdown { width: min(260px, 90vw); max-height: calc(100dvh - var(--pl-header-height) - 16px); overflow: auto; }
+@media (max-width: 760px), (pointer: coarse) {
+  .user-menu-item { min-height: 44px; }
+  .user-menu-trigger { width: 44px; height: 44px; justify-content: center; padding: 0; }
+  .user-menu-name, .user-menu-chevron { display: none; }
 }
 </style>

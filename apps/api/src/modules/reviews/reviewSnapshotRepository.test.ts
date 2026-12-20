@@ -83,7 +83,7 @@ describe('MySQL review snapshot repository', () => {
 
     await expect(repository.claim(7, '2026-09-01')).resolves.toEqual(expect.any(String));
     expect(query.mock.calls[0]?.[0]).toContain("status IN ('pending', 'error')");
-    expect(query.mock.calls[0]?.[0]).toContain("status = 'generating' AND lease_expires_at < UTC_TIMESTAMP()");
+    expect(query.mock.calls[0]?.[0]).toContain("status = 'generating' AND lease_expires_at <= UTC_TIMESTAMP()");
     expect(query.mock.calls[0]?.[0]).toContain("SET status = 'generating'");
     expect(query.mock.calls[0]?.[0]).toContain('claim_token = ?');
     expect(query.mock.calls[0]?.[0]).toContain('lease_expires_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL 6 MINUTE)');

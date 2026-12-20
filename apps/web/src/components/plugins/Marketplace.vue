@@ -1,14 +1,25 @@
 <template>
-  <div id="marketplace-view" class="open">
+  <div
+    id="marketplace-view"
+    ref="dialog"
+    class="open"
+    :class="{ 'has-selection': selectedId }"
+    role="dialog"
+    aria-modal="true"
+    :aria-label="t('marketplace.title', 'Marketplace')"
+    tabindex="-1"
+    @keydown.esc.stop="onEscape"
+  >
     <div class="mp-sidebar">
       <div class="mp-header">
         <span class="mp-title">{{ t('marketplace.title', 'Marketplace') }}</span>
-        <button class="mp-close" @click="$emit('close')">×</button>
+        <button class="mp-close" :aria-label="t('marketplace.close', '关闭市场')" @click="$emit('close')">×</button>
       </div>
 
       <input
         v-model="searchQuery"
         class="mp-search"
+        :aria-label="t('marketplace.search', 'Search plugins...')"
         :placeholder="t('marketplace.search', 'Search plugins...')"
         autocomplete="off"
         @input="onSearchInput"
@@ -36,43 +47,48 @@
         </button>
       </div>
 
-      <div class="mp-list">
-        <div
-          v-for="plugin in marketplace.searchResult.plugins"
-          :key="plugin.id"
-          :class="['mp-item', selectedId === plugin.id ? 'active' : '']"
-          @click="onSelectPlugin(plugin.id)"
-        >
-          <div class="mp-item-row">
-            <div class="mp-item-name">{{ plugin.name }}</div>
-            <span v-if="marketplace.isInstalled(plugin.id)" class="mp-badge installed">
-              {{ t('marketplace.installed', 'Installed') }}
-            </span>
-            <span v-if="plugin.isOfficial" class="mp-badge official">
-              {{ t('marketplace.official', 'Official') }}
-            </span>
-          </div>
-          <div class="mp-item-meta">
-            <span>{{ plugin.author }}</span>
-            <span>v{{ plugin.latestVersion }}</span>
-            <span>{{ plugin.downloadCount }} {{ t('marketplace.downloads', 'installs') }}</span>
-          </div>
-          <div class="mp-item-desc">{{ plugin.description }}</div>
-          <div v-if="plugin.tags.length" class="mp-item-tags">
-            <span v-for="tag in plugin.tags.slice(0, 3)" :key="tag" class="mp-tag">{{ tag }}</span>
-          </div>
+      <div ref="list" class="mp-list" :aria-busy="marketplace.loading">
+        <div v-if="marketplace.loading" role="status" class="mp-loading">
+          <div class="mp-spinner" /> {{ t('marketplace.loading', '正在加载…') }}
         </div>
-
-        <div v-if="marketplace.loading" class="mp-loading">
-          <div class="mp-spinner" />
+        <div v-else-if="marketplace.error" role="alert" class="mp-error">
+          {{ t('marketplace.search_error', '无法读取插件列表。') }}
+          <button class="mp-btn mp-retry" @click="doSearch(requestedPage)">{{ retryText }}</button>
         </div>
-
         <div v-else-if="!marketplace.searchResult.plugins.length" class="mp-empty">
           {{ t('marketplace.empty', 'No plugins found') }}
         </div>
+        <template v-else>
+          <button
+            type="button"
+            v-for="plugin in marketplace.searchResult.plugins"
+            :key="plugin.id"
+            :class="['mp-item', selectedId === plugin.id ? 'active' : '']"
+            @click="onSelectPlugin(plugin.id, $event)"
+          >
+            <span class="mp-item-row">
+              <span class="mp-item-name">{{ plugin.name }}</span>
+              <span v-if="marketplace.isInstalled(plugin.id)" class="mp-badge installed">
+                {{ t('marketplace.installed', 'Installed') }}
+              </span>
+              <span v-if="plugin.isOfficial" class="mp-badge official">
+                {{ t('marketplace.official', 'Official') }}
+              </span>
+            </span>
+            <span class="mp-item-meta">
+              <span>{{ plugin.author }}</span>
+              <span>v{{ plugin.latestVersion }}</span>
+              <span>{{ plugin.downloadCount }} {{ t('marketplace.downloads', 'installs') }}</span>
+            </span>
+            <span class="mp-item-desc">{{ plugin.description }}</span>
+            <span v-if="plugin.tags.length" class="mp-item-tags">
+              <span v-for="tag in plugin.tags.slice(0, 3)" :key="tag" class="mp-tag">{{ tag }}</span>
+            </span>
+          </button>
+        </template>
       </div>
 
-      <div v-if="marketplace.searchResult.total > marketplace.searchResult.pageSize" class="mp-pagination">
+      <div v-if="!marketplace.loading && !marketplace.error && marketplace.searchResult.total > marketplace.searchResult.pageSize" class="mp-pagination">
         <button
           :disabled="marketplace.searchResult.page <= 1"
           class="mp-page-btn"
@@ -93,8 +109,18 @@
       </div>
     </div>
 
-    <div class="mp-detail">
-      <div v-if="!marketplace.currentDetail" class="mp-detail-empty">
+    <div ref="detail" class="mp-detail" :aria-busy="marketplace.detailLoading" tabindex="-1">
+      <button class="mp-back" type="button" @click="backToList">
+        ‹ {{ t('marketplace.back', '返回列表') }}
+      </button>
+      <div v-if="marketplace.detailLoading" class="mp-loading" role="status">
+        <div class="mp-spinner" /> {{ t('marketplace.detail_loading', '正在读取插件详情…') }}
+      </div>
+      <div v-else-if="marketplace.detailError" class="mp-error mp-detail-error" role="alert">
+        {{ t('marketplace.detail_error', '无法读取所选插件详情。') }}
+        <button class="mp-btn mp-retry" @click="retryDetail">{{ retryText }}</button>
+      </div>
+      <div v-else-if="!marketplace.currentDetail || selectedId !== marketplace.currentDetail.id" class="mp-detail-empty">
         {{ t('marketplace.select', 'Select a plugin to view details') }}
       </div>
 
@@ -110,12 +136,13 @@
             </div>
           </div>
           <div class="mp-detail-actions">
-            <template v-if="marketplace.isInstalled(marketplace.currentDetail.id)">
+            <span v-if="marketplace.currentDetail.id === 'theme-pack'">内置主题</span>
+            <template v-else-if="marketplace.isInstalled(marketplace.currentDetail.id)">
               <button
                 v-if="marketplace.isEnabled(marketplace.currentDetail.id)"
                 class="mp-btn"
                 :disabled="busy"
-                @click="onDisable"
+                @click="runAction('disable')"
               >
                 {{ t('marketplace.disable', 'Disable') }}
               </button>
@@ -123,22 +150,33 @@
                 v-else
                 class="mp-btn primary"
                 :disabled="busy"
-                @click="onEnable"
+                @click="runAction('enable')"
               >
                 {{ t('marketplace.enable', 'Enable') }}
               </button>
-              <button class="mp-btn danger" :disabled="busy" @click="onUninstall">
+              <button class="mp-btn danger" :disabled="busy" @click="runAction('uninstall')">
                 {{ t('marketplace.uninstall', 'Uninstall') }}
               </button>
             </template>
             <template v-else>
-              <button class="mp-btn primary" :disabled="busy" @click="onInstall">
+              <button class="mp-btn primary" :disabled="busy" @click="runAction('install')">
                 {{ t('marketplace.install', 'Install') }}
               </button>
             </template>
           </div>
         </div>
 
+        <div v-if="marketplace.pluginsError" class="mp-error" role="alert">
+          {{ t('marketplace.status_error', '无法确认当前安装状态，请重新读取。') }}
+          <button class="mp-btn mp-retry" @click="marketplace.loadMyPlugins()">{{ retryText }}</button>
+        </div>
+        <div v-else-if="actionPending || marketplace.pluginsLoading" role="status" class="mp-action-pending">
+          {{ t('marketplace.working', '正在更新插件状态…') }}
+        </div>
+        <div v-else-if="failedAction" class="mp-error mp-action-error" role="alert">
+          {{ t('marketplace.action_error', '插件操作失败。') }}
+          <button class="mp-btn mp-retry" @click="retryAction">{{ retryText }}</button>
+        </div>
         <div class="mp-detail-body">
           <div class="mp-section">
             <div class="mp-section-label">{{ t('marketplace.description', 'Description') }}</div>
@@ -199,7 +237,7 @@
               <button
                 class="mp-btn primary"
                 :disabled="busy || !themePackInstalled"
-                @click="onApplyTheme"
+                @click="runAction('theme')"
               >
                 {{ t('marketplace.theme_apply', 'Apply Theme') }}
               </button>
@@ -259,12 +297,14 @@
 </template>
 
 <script setup lang="ts">
+import { useDialogLayer } from '@/shared/ui/useDialogLayer';
+defineOptions({ name: 'PluginMarketplace' });
 import type { PluginCategory, ThemeDefinition } from '@plainlist/shared';
-import { computed, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 import { useMarketplaceStore } from '@/features/plugins/model/useMarketplaceStore';
 import { useI18nStore } from '@/shared/i18n/useI18nStore';
 
-defineEmits(['close']);
+const emit = defineEmits(['close']);
 
 const marketplace = useMarketplaceStore();
 const i18n = useI18nStore();
@@ -273,9 +313,26 @@ const searchQuery = ref('');
 const activeCategory = ref<PluginCategory | 'all'>('all');
 const activeSort = ref<'downloads' | 'newest' | 'updated'>('downloads');
 const selectedId = ref<string | null>(null);
-const busy = ref(false);
+const dialog = ref<HTMLElement | null>(null);
+const detail = ref<HTMLElement | null>(null);
+const list = ref<HTMLElement | null>(null);
+let listScroll = 0;
+let returnFocus: HTMLElement | null = null;
+const requestedPage = ref(1);
+const retryText = computed(() => t('marketplace.retry', '重试'));
 
-const themePackInstalled = computed(() => marketplace.isInstalled('theme-pack'));
+type Action = 'install' | 'uninstall' | 'enable' | 'disable' | 'theme';
+const pending = reactive(new Set<string>());
+const failed = reactive(new Map<string, Action>());
+const actionPending = computed(() => selectedId.value !== null && pending.has(selectedId.value));
+const failedAction = computed(() => {
+  const action = selectedId.value && failed.get(selectedId.value);
+  if (action === 'theme' && !marketplace.previewing) return undefined;
+  return action;
+});
+const busy = computed(() => actionPending.value || marketplace.pluginsLoading || Boolean(marketplace.pluginsError));
+
+const themePackInstalled = computed(() => marketplace.currentDetail?.id === 'theme-pack' || marketplace.isInstalled('theme-pack'));
 
 let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -296,8 +353,12 @@ const sortOptions = computed(() => [
   { key: 'updated' as const, label: t('marketplace.sort.updated', 'Updated') },
 ]);
 
-function doSearch() {
-  marketplace.search({
+function doSearch(page = 1) {
+  if (searchTimer) clearTimeout(searchTimer);
+  requestedPage.value = page;
+  if (list.value) list.value.scrollTop = 0;
+  void marketplace.search({
+    page,
     q: searchQuery.value || undefined,
     category: activeCategory.value,
     sortBy: activeSort.value,
@@ -319,76 +380,68 @@ function onSortChange(sort: 'downloads' | 'newest' | 'updated') {
   doSearch();
 }
 
-function onSelectPlugin(id: string) {
+function onSelectPlugin(id: string, event: MouseEvent) {
+  listScroll = list.value?.scrollTop ?? 0;
+  returnFocus = event.currentTarget as HTMLElement;
+  marketplace.revertTheme();
   selectedId.value = id;
-  marketplace.loadDetail(id);
-}
-
-function changePage(delta: number) {
-  const nextPage = marketplace.searchResult.page + delta;
-  marketplace.search({
-    q: searchQuery.value || undefined,
-    category: activeCategory.value,
-    sortBy: activeSort.value,
-    page: nextPage,
+  void marketplace.loadDetail(id);
+  void nextTick(() => {
+    if (detail.value) detail.value.scrollTop = 0;
+    if (window.matchMedia('(max-width: 760px)').matches) detail.value?.focus();
   });
 }
 
-async function onInstall() {
-  if (!marketplace.currentDetail) return;
-  busy.value = true;
+function retryDetail() {
+  if (selectedId.value) void marketplace.loadDetail(selectedId.value);
+}
+
+function backToList() {
+  marketplace.revertTheme();
+  marketplace.clearDetail();
+  selectedId.value = null;
+  void nextTick(() => {
+    if (list.value) list.value.scrollTop = listScroll;
+    returnFocus?.focus({ preventScroll: true });
+  });
+}
+
+function onEscape() {
+  if (selectedId.value && window.matchMedia('(max-width: 760px)').matches) backToList();
+  else emit('close');
+}
+
+function changePage(delta: number) {
+  doSearch(marketplace.searchResult.page + delta);
+}
+
+async function runAction(action: Action) {
+  const id = selectedId.value;
+  if (!id || id !== marketplace.currentDetail?.id || busy.value) return;
+  const themeId = marketplace.previewingThemeId;
+  if (action === 'theme' && (!themePackInstalled.value || !themeId)) return;
+  pending.add(id);
+  failed.delete(id);
   try {
-    await marketplace.install(marketplace.currentDetail.id);
+    if (action === 'install') await marketplace.install(id);
+    else if (action === 'uninstall') await marketplace.uninstall(id);
+    else if (action === 'enable' || action === 'disable') await marketplace.toggle(id, action === 'enable');
+    else if (themeId) await marketplace.saveTheme(themeId);
+  } catch {
+    failed.set(id, action);
   } finally {
-    busy.value = false;
+    pending.delete(id);
   }
 }
 
-async function onUninstall() {
-  if (!marketplace.currentDetail) return;
-  busy.value = true;
-  try {
-    await marketplace.uninstall(marketplace.currentDetail.id);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function onEnable() {
-  if (!marketplace.currentDetail) return;
-  busy.value = true;
-  try {
-    await marketplace.toggle(marketplace.currentDetail.id, true);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function onDisable() {
-  if (!marketplace.currentDetail) return;
-  busy.value = true;
-  try {
-    await marketplace.toggle(marketplace.currentDetail.id, false);
-  } finally {
-    busy.value = false;
-  }
+function retryAction() {
+  if (failedAction.value) void runAction(failedAction.value);
 }
 
 function onPreviewTheme(theme: ThemeDefinition) {
-  if (!themePackInstalled.value) return;
+  if (busy.value || !themePackInstalled.value || selectedId.value !== marketplace.currentDetail?.id) return;
+  if (selectedId.value && failed.get(selectedId.value) === 'theme') failed.delete(selectedId.value);
   marketplace.previewTheme(theme.id, theme.vars);
-}
-
-async function onApplyTheme() {
-  if (!themePackInstalled.value) return;
-  const themeId = marketplace.previewingThemeId;
-  if (!themeId) return;
-  busy.value = true;
-  try {
-    await marketplace.saveTheme(themeId);
-  } finally {
-    busy.value = false;
-  }
 }
 
 function formatDate(dateStr: string): string {
@@ -399,12 +452,19 @@ function formatDate(dateStr: string): string {
   }
 }
 
-onMounted(async () => {
-  await Promise.all([
-    marketplace.search(),
-    marketplace.loadMyPlugins(),
-  ]);
+onMounted(() => {
+  dialog.value?.focus();
+  marketplace.clearDetail();
+  doSearch();
+  void marketplace.loadMyPlugins();
 });
+
+onBeforeUnmount(() => {
+  if (searchTimer) clearTimeout(searchTimer);
+  marketplace.clearDetail();
+  marketplace.revertTheme();
+});
+useDialogLayer(() => true, '#marketplace-view', onEscape);
 </script>
 
 <style scoped>
@@ -537,6 +597,13 @@ onMounted(async () => {
 }
 
 .mp-item {
+  display: block;
+  border: 0;
+  width: 100%;
+  text-align: start;
+  background: transparent;
+  font-family: inherit;
+  overflow-wrap: anywhere;
   padding: 12px 16px;
   cursor: pointer;
   border-bottom: 1px solid var(--faint2);
@@ -679,6 +746,8 @@ onMounted(async () => {
 
 /* Detail panel */
 .mp-detail {
+  min-width: 0;
+  overflow-wrap: anywhere;
   flex: 1;
   overflow-y: auto;
   display: flex;
@@ -695,6 +764,8 @@ onMounted(async () => {
 }
 
 .mp-detail-header {
+  gap: 16px;
+  flex-wrap: wrap;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -710,6 +781,7 @@ onMounted(async () => {
 }
 
 .mp-detail-meta {
+  flex-wrap: wrap;
   display: flex;
   gap: 12px;
   font-size: 11px;
@@ -963,5 +1035,47 @@ onMounted(async () => {
 .mp-stat-label {
   font-size: 10px;
   color: var(--muted);
+}
+
+.mp-back { display: none; }
+.mp-error, .mp-action-pending {
+  padding: 14px 20px;
+  color: var(--dark);
+  font-size: 13px;
+}
+.mp-retry { margin-left: 8px; }
+.mp-item:focus-visible { outline: 2px solid var(--mid); outline-offset: -2px; }
+.mp-list, .mp-detail { overscroll-behavior: contain; }
+@media (max-width: 760px) {
+  #marketplace-view {
+    padding: var(--safe-top, 0px) var(--safe-right, 0px) var(--safe-bottom, 0px) var(--safe-left, 0px);
+  }
+  .mp-sidebar { width: 100%; border: 0; }
+  #marketplace-view.has-selection .mp-sidebar,
+  #marketplace-view:not(.has-selection) .mp-detail { display: none; }
+  .mp-back {
+    display: block;
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    width: 100%;
+    font-size: 15px;
+    padding: 14px 18px;
+    background: var(--surface);
+    border: 0;
+    border-bottom: 1px solid var(--faint);
+    color: var(--dark);
+    text-align: start;
+    cursor: pointer;
+  }
+  .mp-search { font-size: 16px; }
+  .mp-tabs, .mp-sort, .mp-detail-actions, .mp-item-meta { flex-wrap: wrap; }
+  .mp-btn, .mp-tab, .mp-sort-btn, .mp-page-btn, .mp-close { min-height: 40px; }
+  .mp-btn, .mp-tab, .mp-sort-btn { font-size: 12px; }
+  .mp-close { min-width: 40px; }
+  .mp-detail-header, .mp-detail-body { padding: 20px; }
+  .mp-detail-header { flex-direction: column; }
+  .mp-detail-info { max-width: 100%; }
+  .mp-detail-actions .mp-btn { font-size: 14px; min-height: 44px; }
 }
 </style>

@@ -67,7 +67,6 @@ function fbm(x: number, y: number, s: number, oct = 4) {
   for (let i = 0; i < oct; i += 1) { v += amp * noise(x * f, y * f, s + i * 57); m += amp; amp *= 0.5; f *= 2; }
   return v / m;
 }
-const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 
 interface Seed { task: AtlasTask; x: number; y: number; weight: number }
 interface Pt { x: number; y: number }

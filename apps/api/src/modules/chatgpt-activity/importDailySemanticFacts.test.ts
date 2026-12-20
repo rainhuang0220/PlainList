@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const query = vi.fn();
-vi.mock('../../db/pool', () => ({ pool: { query: (...args: unknown[]) => query(...args) } }));
+vi.mock('../../db/pool', () => ({ pool: { getConnection: async () => ({ query, beginTransaction: vi.fn(), commit: vi.fn(), rollback: vi.fn(), release: vi.fn() }) } }));
 
 import { importDailySemanticFacts } from './importDailySemanticFacts';
 import { dirtyClosedWeekForJournalDate, generateCurrentWeeklyReviewSnapshot } from '../reviews/weeklyReviewSnapshot';
@@ -20,13 +20,15 @@ describe('importDailySemanticFacts', () => {
     vi.mocked(generateCurrentWeeklyReviewSnapshot).mockClear();
   });
 
-  it('patches compact_payload only and never rewrites activity facts or weekly snapshots', async () => {
+  it('patches compact_payload, queues dates and invalidates affected snapshots without replacing local facts', async () => {
     query
       .mockResolvedValueOnce([[{
         id: 44,
         compact_payload: { summary: '从 ChatGPT 本地对话中提取到有意义的用户活动。', localFacts: [{ title: '完成PlainList scheduler' }] },
       }]])
-      .mockResolvedValueOnce([{ affectedRows: 1 }]);
+      .mockResolvedValueOnce([[{ date_key: '2026-08-29' }]])
+      .mockResolvedValueOnce([[{ date_key: '2026-08-30' }]])
+      .mockResolvedValue([{ affectedRows: 1 }]);
 
     const result = await importDailySemanticFacts(user, {
       'conv-1': [{
@@ -41,7 +43,9 @@ describe('importDailySemanticFacts', () => {
     expect(result).toEqual({ updated: 1, skipped: 0 });
     expect(query.mock.calls.some(([sql]) => /UPDATE activity_sources SET compact_payload/i.test(String(sql)))).toBe(true);
     expect(query.mock.calls.some(([sql]) => /DELETE FROM activity_facts|INSERT INTO activity_facts/i.test(String(sql)))).toBe(false);
-    expect(query.mock.calls.some(([sql]) => /weekly_activity_intelligence|weekly_review/i.test(String(sql)))).toBe(false);
+    expect(query.mock.calls.some(([sql]) => /weekly_review_snapshots/i.test(String(sql)))).toBe(true);
+    const dates = query.mock.calls.find(([sql]) => /INSERT INTO activity_recompute_queue/i.test(sql));
+    expect(dates?.[1].flat(3)).toEqual(expect.arrayContaining(['2026-08-29', '2026-08-30', '2026-08-31']));
     expect(dirtyClosedWeekForJournalDate).not.toHaveBeenCalled();
     expect(generateCurrentWeeklyReviewSnapshot).not.toHaveBeenCalled();
     const update = query.mock.calls.find(([sql]) => /UPDATE activity_sources SET compact_payload/i.test(String(sql)));

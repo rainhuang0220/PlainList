@@ -1,18 +1,28 @@
 <template>
   <div id="app-root" :class="{ 'dashboard-ready': dashboardReady }">
-    <template v-if="!auth.isLoggedIn">
-      <AuthTerminal
-        v-if="authMode === 'terminal'"
+    <dialog ref="logoutDialog" class="logout-dialog" @cancel.prevent>
+      <span role="status">正在保存并退出…</span>
+    </dialog>
+    <div v-if="auth.token && !auth.isLoggedIn && !signingOut" class="session-state">
+      <div v-if="restoreError" class="restore-error" role="alert">
+        <p>暂时无法验证登录状态，登录凭据已保留。</p>
+        <button @click="restoreLogin">重试连接</button>
+        <button @click="logout">退出此账号</button>
+      </div>
+      <span v-else role="status">正在恢复登录…</span>
+    </div>
+    <template v-else-if="!auth.isLoggedIn && !signingOut">
+      <p v-if="notice" class="auth-notice" role="status">{{ notice }}</p>
+      <component
+        :is="authMode === 'terminal' ? AuthTerminal : AuthGraphic"
         @graphic="authMode = 'graphic'"
-      />
-      <AuthGraphic
-        v-else
         @terminal="authMode = 'terminal'"
-      />
-      <a class="auth-download" :href="downloadHref">下载 PlainList</a>
+      >
+        <a class="auth-download" :href="downloadHref" @click.stop>下载 PlainList</a>
+      </component>
     </template>
-    <template v-else>
-      <ChatgptActivitySyncAgent />
+    <template v-else-if="auth.isLoggedIn">
+      <ChatgptActivitySyncAgent v-if="!signingOut" />
       <Transition name="loader-fade">
         <div v-if="isDashboardLoading" class="app-loader">
           <div class="app-loader-panel">
@@ -25,7 +35,7 @@
         </div>
       </Transition>
 
-      <nav class="app-nav">
+      <nav class="app-nav" aria-label="时间视图">
         <div class="nav-logo">PL/</div>
         <div class="nav-links">
           <a
@@ -33,6 +43,7 @@
             :key="section.id"
             :href="`#${section.id}`"
             :class="{ active: activeSection === section.id }"
+            :aria-current="activeSection === section.id ? 'location' : undefined"
             @click.prevent="scrollTo(section.id)"
           >
             {{ section.label }}
@@ -40,7 +51,7 @@
         </div>
         <div class="nav-right">
           <button
-            v-for="widget in installedWidgets"
+            v-for="widget in compact ? [] : installedWidgets"
             :key="widget.id"
             class="nav-widget-btn"
             :title="widget.name"
@@ -57,6 +68,8 @@
             ⊞
           </button>
           <UserMenu
+            :widgets="compact ? installedWidgets : []"
+            @widget="activeWidget = $event"
             :username="auth.currentUser ?? ''"
             @open-settings="openUserSettings"
             @logout="logout"
@@ -64,11 +77,20 @@
         </div>
       </nav>
 
-      <ClockSection id="s1" class="app-section" style="--section-delay: 0ms" />
-      <PlansSection id="s2" class="app-section" style="--section-delay: 70ms" />
-      <WeekSection id="s3" class="app-section" style="--section-delay: 140ms" />
-      <TrackerSection id="s4" class="app-section" style="--section-delay: 210ms" />
-      <CalendarSection id="s5" class="app-section" style="--section-delay: 280ms" />
+      <div v-if="dashboardError" class="dashboard-error session-state" role="alert">
+        <p>{{ coreLoaded ? '当前显示上次加载的数据。' : '计划或打卡记录暂时无法加载。' }}</p>
+        <button @click="loadDashboard">重试加载</button>
+      </div>
+      <template v-if="coreLoaded">
+        <ClockSection @today="scrollTo('s2')" id="s1" class="app-section" style="--section-delay: 0ms" @vue:mounted="loaded('s1')" />
+        <PlansSection ref="daySection" id="s2" class="app-section" style="--section-delay: 70ms" @vue:mounted="loaded('s2')" />
+        <template v-for="item in historySections" :key="item.id">
+          <component :is="item.view" v-if="mounted.has(item.id)"
+                     v-bind="item.id === 's5' ? { active: activeSection === item.id } : {}"
+                     :id="item.id" class="app-section" @vue:mounted="loaded(item.id)" />
+          <div v-else :id="item.id" data-placeholder="true" class="history-placeholder" aria-hidden="true"></div>
+        </template>
+      </template>
 
       <Marketplace v-if="showPluginChrome && marketplaceOpen" @close="marketplaceOpen = false" />
       <UserSettingsPanel
@@ -80,7 +102,9 @@
       />
       <template v-for="widget in installedWidgets" :key="widget.id">
         <WidgetPanel
-          v-if="activeWidget === widget.id && widget.widgetUrl"
+          v-if="activeWidget === widget.id"
+          :plugin-id="widget.id"
+          @refresh="marketplace.loadAvailableManifests(widget.id)"
           :title="widget.name"
           :src="widget.widgetUrl"
           @close="activeWidget = null"
@@ -92,47 +116,74 @@
 
 <script setup lang="ts">
 import type { AuthAccount } from '@plainlist/shared';
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, h, onMounted, ref, watch, type Component } from 'vue';
 import { useAuthStore } from '@/features/auth/model/useAuthStore';
 import { useChecksStore } from '@/features/checks/model/useChecksStore';
-import { useDurationChartPrefsStore } from '@/features/duration-stats/useDurationChartPrefsStore';
 import { useLocaleStore } from '@/features/locale/model/useLocaleStore';
 import { usePlansStore } from '@/features/plans/model/usePlansStore';
-import { useReviewsStore } from '@/features/reviews/model/useReviewsStore';
-import { useUserProfileStore } from '@/features/user-profile/model/useUserProfileStore';
 import { useMarketplaceStore } from '@/features/plugins/model/useMarketplaceStore';
 import { useApi } from '@/shared/api/useApi';
 import { useI18nStore } from '@/shared/i18n/useI18nStore';
-import { getNotificationScheduler } from '@/shared/notifications';
+import { controlFish } from '@/features/plugins/model/fishTime';
+import { useReminders } from '@/shared/notifications/useReminders';
+import { useDurationChartPrefsStore } from '@/features/duration-stats/useDurationChartPrefsStore';
 import { productDownloadHref } from '@/features/download/recommendPlatform';
+import { useCompactLayout } from '@/shared/ui/useCompactLayout';
+import { useSectionNavigation } from '@/shared/ui/useSectionNavigation';
+import LazyFailure from '@/shared/ui/LazyFailure.vue';
 import { isNativePlatform } from '@/shared/platform';
 import UserMenu from '@/components/settings/UserMenu.vue';
-import UserSettingsPanel from '@/components/settings/UserSettingsPanel.vue';
 import AuthTerminal from '@/components/auth/AuthTerminal.vue';
 import AuthGraphic from '@/components/auth/AuthGraphic.vue';
-import Marketplace from '@/components/plugins/Marketplace.vue';
-import WidgetPanel from '@/components/plugins/WidgetPanel.vue';
-import CalendarSection from '@/views/sections/CalendarSection.vue';
-import ClockSection from '@/views/sections/ClockSection.vue';
-import PlansSection from '@/views/sections/PlansSection.vue';
-import TrackerSection from '@/views/sections/TrackerSection.vue';
-import WeekSection from '@/views/sections/WeekSection.vue';
-import ChatgptActivitySyncAgent from '@/components/chatgpt/ChatgptActivitySyncAgent.vue';
 
+// Keep the next viewport out of the observer while section code is in flight.
+// Without a placeholder every async section briefly collapses to zero height.
+const loadingSection = {
+  inheritAttrs: false,
+  render: () => h('div', { class: 'history-placeholder', role: 'status' }, '正在加载…'),
+};
+function lazy<T extends Component>(loader: () => Promise<{ default: T }>, section = false) {
+  return defineAsyncComponent<T>({
+    loader, errorComponent: LazyFailure,
+    loadingComponent: section ? loadingSection : undefined, delay: 0,
+    onError(_, retry, fail, count) { if (count === 1) retry(); else fail(); },
+  });
+}
+
+const UserSettingsPanel = lazy(() => import('@/components/settings/UserSettingsPanel.vue'));
+const Marketplace = lazy(() => import('@/components/plugins/Marketplace.vue'));
+const WidgetPanel = lazy(() => import('@/components/plugins/WidgetPanel.vue'));
+const CalendarSection = lazy(() => import('@/views/sections/CalendarSection.vue'), true);
+const ClockSection = lazy(() => import('@/views/sections/ClockSection.vue'), true);
+const PlansSection = lazy(() => import('@/views/sections/PlansSection.vue'), true);
+const TrackerSection = lazy(() => import('@/views/sections/TrackerSection.vue'), true);
+const WeekSection = lazy(() => import('@/views/sections/WeekSection.vue'), true);
+const ChatgptActivitySyncAgent = lazy(() => import('@/components/chatgpt/ChatgptActivitySyncAgent.vue'));
+const historySections = [
+  { id: 's3', view: WeekSection },
+  { id: 's4', view: TrackerSection },
+  { id: 's5', view: CalendarSection },
+];
+
+defineProps<{ notice?: string }>();
+const emit = defineEmits<{ signedOut: [message: string] }>();
+const daySection = ref<InstanceType<typeof PlansSection> | null>(null);
+const logoutDialog = ref<HTMLDialogElement>();
+const signingOut = ref(false);
 const downloadHref = productDownloadHref();
 const auth = useAuthStore();
 const plans = usePlansStore();
 const checks = useChecksStore();
-const reviews = useReviewsStore();
-const durationChartPrefs = useDurationChartPrefsStore();
-const userProfile = useUserProfileStore();
+const reminders = useReminders();
+const durationPrefs = useDurationChartPrefsStore();
 const localeStore = useLocaleStore();
 const marketplace = useMarketplaceStore();
 const i18n = useI18nStore();
 const { get } = useApi();
 
 // Phone WebView: start on the form login. ASCII terminal banners overflow on narrow screens.
-const authMode = ref<'terminal' | 'graphic'>(isNativePlatform() ? 'graphic' : 'terminal');
+const compact = useCompactLayout();
+const authMode = ref<'terminal' | 'graphic'>(isNativePlatform() || compact.value ? 'graphic' : 'terminal');
 const marketplaceOpen = ref(false);
 const userSettingsOpen = ref(false);
 const userSettingsSection = ref<'account' | 'ai' | 'profile' | 'theme' | 'chatgpt-local-sync' | 'ai-journal'>('ai');
@@ -142,14 +193,21 @@ const showPluginChrome = computed(() => !isNativePlatform());
 const installedWidgets = computed(() =>
   showPluginChrome.value ? marketplace.installedWidgets : [],
 );
-const activeSection = ref('s1');
 const isDashboardLoading = ref(false);
 const dashboardReady = ref(false);
+const coreLoaded = ref(false);
+const { activeSection, mounted, scrollTo, loaded } = useSectionNavigation(coreLoaded);
+watch(coreLoaded, ready => {
+  if (ready && !signingOut.value) void reminders.restore(auth.userId);
+});
+const dashboardError = ref(false);
+const restoreError = ref(false);
 
 watch(
   () => localeStore.locale,
   (locale) => {
     i18n.setLocale(locale);
+    document.documentElement.lang = locale;
   },
   { immediate: true },
 );
@@ -169,39 +227,6 @@ function t(key: string, fallback: string) {
 }
 
 
-function scrollTo(id: string) {
-  const element = document.getElementById(id);
-  if (!element) {
-    activeSection.value = id;
-    return;
-  }
-  // Sections already reserve top padding for the fixed nav.
-  // Align the section edge to the viewport top (nav overlays that padding).
-  // Do NOT subtract nav height — that leaves a strip of the previous section visible.
-  const top = window.scrollY + element.getBoundingClientRect().top;
-  window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
-  activeSection.value = id;
-}
-
-let scrollTimer: number | null = null;
-function onScroll() {
-  if (scrollTimer !== null) {
-    window.clearTimeout(scrollTimer);
-  }
-
-  scrollTimer = window.setTimeout(() => {
-    for (const section of [...sections.value].reverse()) {
-      const element = document.getElementById(section.id);
-      if (element && element.getBoundingClientRect().top <= 80) {
-        activeSection.value = section.id;
-        return;
-      }
-    }
-
-    activeSection.value = 's1';
-  }, 50);
-}
-
 let dashboardLoadSeq = 0;
 
 async function loadDashboard() {
@@ -212,32 +237,32 @@ async function loadDashboard() {
   dashboardReady.value = true;
   isDashboardLoading.value = true;
 
+  dashboardError.value = false;
   const now = new Date();
   const year = now.getFullYear();
   const month = now.getMonth() + 1;
-
   try {
     await Promise.all([
       plans.fetch(),
       checks.fetchMonth(year, month),
       checks.fetchMonth(month === 1 ? year - 1 : year, month === 1 ? 12 : month - 1),
-      marketplace.loadMyPlugins(),
-      marketplace.loadAvailableManifests(),
     ]);
-    try {
-      await marketplace.ensureThemePack();
-      await marketplace.loadActiveTheme();
-    } catch (themeError) {
-      console.warn('[PlainList] theme bootstrap failed', themeError);
-    }
-    void getNotificationScheduler().requestPermission();
-  } catch (error) {
-    console.error('[PlainList] dashboard load failed', error);
+    if (seq === dashboardLoadSeq) coreLoaded.value = true;
+  } catch {
+    if (seq === dashboardLoadSeq && !auth.expired) dashboardError.value = true;
   } finally {
-    if (seq !== dashboardLoadSeq) return;
-    isDashboardLoading.value = false;
-    dashboardReady.value = true;
+    if (seq === dashboardLoadSeq) isDashboardLoading.value = false;
   }
+}
+
+async function loadPlugins() {
+  // Themes are built-in. Native devices never enumerate desktop widgets.
+  const themes = marketplace.loadActiveTheme();
+  if (showPluginChrome.value) {
+    await marketplace.loadMyPlugins();
+    if (!auth.sessionSignal.aborted) await marketplace.loadAvailableManifests();
+  }
+  await themes;
 }
 
 watch(
@@ -245,6 +270,7 @@ watch(
   (loggedIn) => {
     if (loggedIn) {
       void loadDashboard();
+      void loadPlugins().catch(() => {});
       return;
     }
     dashboardReady.value = false;
@@ -252,15 +278,34 @@ watch(
   },
 );
 
+watch(() => auth.expired, expired => {
+  if (expired) void logout();
+});
+
 async function logout() {
-  await getNotificationScheduler().clearAll();
-  plans.clear();
-  checks.clear();
-  reviews.clear();
-  durationChartPrefs.clear();
-  userProfile.clear();
+  if (signingOut.value) return;
+  signingOut.value = true;
+  logoutDialog.value?.showModal();
+  const result = await daySection.value?.finishEditing();
+  if (result === 'unidentified' && !window.confirm('日记未同步，旧版服务无法绑定草稿。放弃未保存的内容并退出？')) {
+    signingOut.value = false;
+    logoutDialog.value?.close();
+    return;
+  }
+
+  ++dashboardLoadSeq;
+  let notice = result === 'retained' ? '日记未同步。请在关闭此窗口前用原账号登录，在复盘中恢复草稿。' : '';
+  if (auth.expired) notice = '登录已过期，请重新登录。' + notice;
+  durationPrefs.clear();
+  const [fish, alerts, session] = await Promise.allSettled([
+    controlFish('stop'), reminders.detach(auth.userId), auth.logout(),
+  ]);
+  if (fish.status === 'rejected') notice += ' 无法确认 FishTime 状态，请关闭桌面应用。';
+  if (alerts.status === 'rejected') notice += ' 未能清除本机通知，请在系统设置中检查。';
+  if (session.status === 'rejected') notice += ' 无法确认设备登录凭据已清除，请清除本机应用数据后再交给他人使用。';
   marketplace.clear();
-  await auth.logout();
+  history.replaceState({}, '', location.pathname + location.search);
+  emit('signedOut', notice);
 }
 
 function openUserSettings(section: 'account' | 'ai' | 'profile' | 'theme' | 'chatgpt-local-sync' | 'ai-journal') {
@@ -268,37 +313,55 @@ function openUserSettings(section: 'account' | 'ai' | 'profile' | 'theme' | 'cha
   userSettingsOpen.value = true;
 }
 
-onMounted(async () => {
-  window.addEventListener('scroll', onScroll);
-  if (auth.token) {
-    try {
-      const me = await get<AuthAccount>('/auth/me');
-      await auth.setAuth(auth.token, me.username, me.isAdmin);
-      // loadDashboard runs via the isLoggedIn watch
-    } catch {
-      dashboardReady.value = false;
-      isDashboardLoading.value = false;
-      await auth.logout();
-    }
+async function restoreLogin() {
+  const { token, sessionVersion } = auth;
+  if (!token) return;
+  restoreError.value = false;
+  try {
+    const me = await get<AuthAccount>('/auth/me');
+    if (sessionVersion !== auth.sessionVersion || signingOut.value) return;
+    if (!me.username) throw new Error('Invalid account');
+    await auth.setAuth(token, me.username, me.isAdmin, me.userId);
+  } catch {
+    if (sessionVersion === auth.sessionVersion && !auth.expired) restoreError.value = true;
   }
+}
+
+onMounted(() => {
+  void restoreLogin();
 });
 
-onUnmounted(() => {
-  window.removeEventListener('scroll', onScroll);
-});
 </script>
 
 <style scoped>
+.logout-dialog { border: none; padding: 24px; border-radius: 12px; }
+.logout-dialog::backdrop { background: #f7f6f3; }
+.auth-notice {
+  position: fixed;
+  z-index: 10001;
+  bottom: 50px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(420px, 90vw);
+  background: var(--surface);
+  color: var(--dark);
+  padding: 12px;
+}
+
 .auth-download {
   position: fixed;
   left: 50%;
   bottom: calc(20px + env(safe-area-inset-bottom, 0px));
   transform: translateX(-50%);
   z-index: 2;
+  display: grid; place-items: center; min-height: 44px; padding: 0 10px;
   font-size: 13px;
   color: var(--muted);
   text-decoration: none;
 }
+.auth-graphic .auth-download { position: static; transform: none; }
+.session-state { min-height: 70vh; display: grid; place-content: center; text-align: center; padding: 1rem; }
+.session-state button { cursor: pointer; padding: 12px; margin: 6px; border: 1px solid var(--faint); border-radius: 8px; }
 .auth-download:hover {
   color: var(--dark);
 }

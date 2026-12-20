@@ -191,3 +191,38 @@ test('dogfoods a fixture archive from folder scan through a compact activity dig
   assert.ok(digest.dailySemanticFacts.length >= 1);
   assert.ok(digest.dailySemanticFacts.every((fact) => fact.summary.endsWith('。')));
 });
+
+test('only explicit outcomes become outputs, including mixed sentences', () => {
+  const digest = (content) => buildLocalDigest(parseArchive({
+    conversation_id: 'outcomes', title: 'PlainList 测试记录',
+    update_time: '2026-09-04T06:00:00Z',
+    messages: [{ message_id: 'm', role: 'user', occurred_at: '2026-09-04T06:00:00Z', content }],
+  }));
+  for (const text of [
+    '今天明确决定不对 PlainList 进行封板。', '今天没有完成 PlainList 代码审查。',
+    '计划明天完成代码审查。', '帮我修复 PlainList 测试并完成封板。',
+    'PlainList 代码可能已经完成了封板。', '完成了 PlainList 全部代码审查？',
+    '今天还没修复 PlainList 代码回归问题。', '准备发布 PlainList 工程测试版本。',
+  ]) {
+    const result = digest(text);
+    assert.deepEqual(result.outputs, [], text);
+    assert.equal(result.dailySemanticFacts.some(fact => fact.status === 'completed' || /完成了.*封板/.test(fact.summary)), false, text);
+  }
+  const done = digest('今天完成了 PlainList 当前版本的代码封板。');
+  assert.equal(done.outputs.length, 1);
+  assert.equal(done.dailySemanticFacts[0]?.status, 'completed');
+  const mixed = digest('今天完成了 PlainList 的代码回归测试。计划明天继续产品测试。');
+  assert.equal(mixed.outputs.length, 1);
+  assert.equal(mixed.dailySemanticFacts.some(fact => fact.status === 'planned'), true);
+});
+
+test('the fourth day remains attributable even if localFacts are capped and each day has identical text', () => {
+  const archive = parseArchive({
+    conversation_id: 'four', title: '测试记录', update_time: '2026-09-04T06:00:00Z',
+    messages: [1, 2, 3, 4].map(n => ({ message_id: 'm' + n, role: 'user',
+      occurred_at: '2026-09-0' + n + 'T06:00:00Z', content: '完成了 PlainList 当前版本的代码回归测试。' })),
+  });
+  const digest = buildLocalDigest(archive);
+  assert.equal(digest.localFacts.length, 3);
+  assert.deepEqual(digest.dailySemanticFacts.map(fact => fact.dateKey), ['2026-09-01', '2026-09-02', '2026-09-03', '2026-09-04']);
+});

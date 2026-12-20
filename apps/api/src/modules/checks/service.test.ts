@@ -1,12 +1,16 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const query = vi.fn();
+const db = { query, beginTransaction: vi.fn(), commit: vi.fn(), rollback: vi.fn(), release: vi.fn() };
+const invalidate = vi.hoisted(() => vi.fn());
+vi.mock('../reviews/invalidateReviewDates', () => ({ invalidateReviewDates: invalidate }));
+vi.mock('../../config/env', () => ({ env: { APP_TIME_ZONE: 'Asia/Shanghai' } }));
 
 vi.mock('../../db/pool', () => ({
-  pool: { query: (...args: unknown[]) => query(...args) },
+  pool: { getConnection: async () => db, query: (...args: unknown[]) => query(...args) },
 }));
 
-import { resolveActualMinutes, upsertCheck } from './service';
+import { resolveActualMinutes, upsertCheck, upsertChecksBatch } from './service';
 
 const user = { id: 1, username: 't', isAdmin: false };
 
@@ -37,15 +41,15 @@ describe('resolveActualMinutes', () => {
 });
 
 describe('upsertCheck', () => {
+  afterEach(() => vi.useRealTimers());
   beforeEach(() => {
-    query.mockReset();
+    vi.resetAllMocks();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-08-12T00:00:00Z'));
   });
 
   it('returns resolved CheckDayState after upsert', async () => {
-    // ownership
-    query.mockResolvedValueOnce([[{ id: 7 }]]);
-    // plan durations
-    query.mockResolvedValueOnce([[{ id: 7, duration_minutes: 30 }]]);
+    query.mockResolvedValueOnce([[{ id: 7, type: 'habit', visible_from: '2026-08-01', duration_minutes: 30 }]]);
     // existing actuals
     query.mockResolvedValueOnce([[]]);
     // insert
@@ -62,8 +66,7 @@ describe('upsertCheck', () => {
   });
 
   it('preserves existing custom actual when omitted on re-complete', async () => {
-    query.mockResolvedValueOnce([[{ id: 7 }]]);
-    query.mockResolvedValueOnce([[{ id: 7, duration_minutes: 30 }]]);
+    query.mockResolvedValueOnce([[{ id: 7, type: 'habit', visible_from: '2026-08-01', duration_minutes: 30 }]]);
     query.mockResolvedValueOnce([[{
       plan_id: 7,
       check_date: '2026-08-12',
@@ -77,8 +80,7 @@ describe('upsertCheck', () => {
   });
 
   it('clears actual when undone', async () => {
-    query.mockResolvedValueOnce([[{ id: 7 }]]);
-    query.mockResolvedValueOnce([[{ id: 7, duration_minutes: 30 }]]);
+    query.mockResolvedValueOnce([[{ id: 7, type: 'habit', visible_from: '2026-08-01', duration_minutes: 30 }]]);
     query.mockResolvedValueOnce([[{
       plan_id: 7,
       check_date: '2026-08-12',
@@ -92,8 +94,7 @@ describe('upsertCheck', () => {
   });
 
   it('explicit null resets to plan default', async () => {
-    query.mockResolvedValueOnce([[{ id: 7 }]]);
-    query.mockResolvedValueOnce([[{ id: 7, duration_minutes: 30 }]]);
+    query.mockResolvedValueOnce([[{ id: 7, type: 'habit', visible_from: '2026-08-01', duration_minutes: 30 }]]);
     query.mockResolvedValueOnce([[{
       plan_id: 7,
       check_date: '2026-08-12',
@@ -104,5 +105,32 @@ describe('upsertCheck', () => {
     await expect(
       upsertCheck(user, { planId: 7, date: '2026-08-12', done: true, actualMinutes: null }),
     ).resolves.toEqual({ done: true, actualMinutes: 30 });
+  });
+
+  it.each([
+    {type: 'habit', visible_from: '2026-08-13'},
+    {type: 'habit', stopped_from: '2026-08-12'},
+    {type: 'todo', scheduled_date: '2026-08-10'},
+  ])('rejects days outside the plan visibility window for %j', async record => {
+    query.mockResolvedValueOnce([[{ id: 7, ...record }]]);
+    await expect(upsertCheck(user, { planId: 7, date: '2026-08-12', done: true })).rejects.toMatchObject({ status: 409 });
+    expect(db.rollback).toHaveBeenCalledOnce();
+    expect(query.mock.calls[0][0]).toMatch(/deleted_at IS NULL.*FOR UPDATE/s);
+  });
+
+  it('rejects a future check even in a batch', async () => {
+    query.mockResolvedValueOnce([[{id: 7, type: 'habit'}]]);
+    await expect(upsertChecksBatch(user, {checks:[{planId: 7,date:'2026-08-13',done:true}]})).rejects.toMatchObject({status:409});
+    expect(db.commit).not.toHaveBeenCalled();
+  });
+  it('invalidates the affected days before commit and rolls back on failure', async () => {
+    query.mockResolvedValueOnce([[{id: 7, type: 'habit'}]]).mockResolvedValueOnce([[]]).mockResolvedValueOnce([{affectedRows:1}]);
+    invalidate.mockRejectedValueOnce(new Error('write failed'));
+    await expect(upsertChecksBatch(user, { checks: [
+      {planId: 7,date:'2026-08-11',done:true}, {planId: 7,date:'2026-08-12',done:false},
+    ]})).rejects.toThrow('write failed');
+    expect(invalidate).toHaveBeenCalledWith(db, user.id, ['2026-08-11','2026-08-12']);
+    expect(db.rollback).toHaveBeenCalledOnce();
+    expect(db.release).toHaveBeenCalledOnce();
   });
 });

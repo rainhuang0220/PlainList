@@ -1,0 +1,3 @@
+ALTER TABLE plans
+  ADD COLUMN stopped_from DATE NULL,
+  ADD COLUMN deleted_at DATETIME NULL;

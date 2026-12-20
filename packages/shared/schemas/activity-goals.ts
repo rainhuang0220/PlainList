@@ -5,7 +5,7 @@ export const activityGoalTimeHorizonSchema = z.enum(['near_term', 'medium_term',
 export const activityGoalStatusSchema = z.enum(['active', 'paused', 'achieved', 'archived']);
 
 const goalText = z.string().trim().min(1).max(160);
-const goalList = z.array(z.string().trim().min(1).max(240)).max(12).default([]);
+const goalList = z.array(z.string().trim().min(1).max(240)).max(12);
 
 export const createActivityGoalSchema = z.object({
   title: goalText,
@@ -14,11 +14,16 @@ export const createActivityGoalSchema = z.object({
   timeHorizon: activityGoalTimeHorizonSchema,
   status: activityGoalStatusSchema.default('active'),
   domain: z.string().trim().max(80).nullable().optional(),
-  successSignals: goalList,
-  antiGoals: goalList,
+  successSignals: goalList.default([]),
+  antiGoals: goalList.default([]),
 }).strict();
 
-export const updateActivityGoalSchema = createActivityGoalSchema.partial().omit({ status: true }).extend({
+export const archiveActivityGoalSchema = z.object({ version: z.number().int().positive() }).strict();
+
+export const updateActivityGoalSchema = createActivityGoalSchema.partial().extend({
+  version: archiveActivityGoalSchema.shape.version,
+  successSignals: goalList.optional(),
+  antiGoals: goalList.optional(),
   status: activityGoalStatusSchema.optional(),
 }).strict();
 

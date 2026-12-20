@@ -57,6 +57,8 @@ export interface PluginConfigField {
 
 export interface UserPluginRecord {
   pluginId: string;
+  name?: string;
+  category?: string;
   version: string;
   enabled: boolean;
   settings: Record<string, unknown>;
@@ -107,11 +109,13 @@ export interface AuthenticatedUser {
 }
 
 export interface AuthAccount {
+  userId?: number;
   username: string;
   isAdmin: boolean;
 }
 
 export interface AuthSuccessResponse {
+  userId: number;
   token: string;
   username: string;
   isAdmin: boolean;
@@ -133,6 +137,14 @@ export interface PlanRecord {
    * calendar don't show habits that didn't exist yet.
    */
   visibleFrom?: string | null;
+  /** Exclusive upper bound for a habit. Stopping leaves all earlier check-ins intact. */
+  stoppedFrom?: string | null;
+  /** Number of recorded days affected if this plan is moved to trash. */
+  checkedDays?: number;
+}
+
+export interface TrashedPlan extends PlanRecord {
+  restoreUntil: string;
 }
 
 export interface CheckDayState {
@@ -158,6 +170,8 @@ export interface AiIntakeItem {
   name: string;
   type: PlanType;
   time: string;
+  /** Explicit null removes a duration inferred from a legacy why/note hint. */
+  durationMinutes?: number | null;
   priority?: AiIntakePriority;
   order?: number;
   why?: string;
@@ -199,6 +213,9 @@ export interface UserProfileEvidenceRecord {
 }
 
 export interface UserProfileTraitRecord {
+  suggestedTitle?: string;
+  suggestedImpactRatio?: number;
+  hasOverrides?: boolean;
   id: number;
   traitKey: string;
   title: string;
@@ -281,7 +298,7 @@ export interface WeeklyReviewRuntime {
   weeklyModel: string | null;
   weeklySource: 'user' | 'server' | 'none';
   weeklyHost: string | null;
-  activityMethod: 'deterministic_local';
+  activityMethod: 'deterministic_local' | 'model' | 'model_fallback' | 'unknown';
 }
 
 export interface WeeklyReviewPage {
@@ -346,6 +363,8 @@ export interface AiUserSettings {
 
 /** Safe subset returned to the client — never includes the full API key. */
 export interface AiUserSettingsView {
+  /** Optional public preset, so quick fill never sends a mutation request. */
+  serverPreset?: Omit<AiUserSettings, 'apiKey'>;
   provider: AiProvider;
   baseUrl: string;
   model: string;
@@ -371,6 +390,8 @@ export type ChatgptConnectionDisplayState =
   | 'ready';
 
 export interface ChatgptActivityConnectionView {
+  syncState?: import('../schemas/chatgpt-activity').SyncState;
+  lastActivityMethod?: WeeklyReviewRuntime['activityMethod'];
   status: 'not_connected' | 'connected' | 'bootstrapping';
   viaDesktop: boolean;
   lastSyncedAt: string | null;
@@ -383,16 +404,6 @@ export interface ChatgptActivityConnectionView {
   latestJournalDate: string | null;
   historicalStartDate: string;
   displayState: ChatgptConnectionDisplayState;
-}
-
-/**
- * Same as AiUserSettingsView, but ALSO returns the full apiKey.
- * Only used by `POST /ai-intake/settings/apply-default` so the demo form
- * can be pre-filled with the server-side default key. Never exposed by
- * GET endpoints (which always use AiUserSettingsView).
- */
-export interface AiUserSettingsViewWithKey extends AiUserSettingsView {
-  apiKey: string;
 }
 
 export interface AiConnectionTestResult {

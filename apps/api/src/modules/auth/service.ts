@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs';
-import type { AuthAccount, AuthSuccessResponse, AuthenticatedUser } from '@plainlist/shared';
-import { loginSchema, registerSchema } from '@plainlist/shared';
+import type { AuthSuccessResponse, AuthenticatedUser } from '@plainlist/shared';
+import { DEMO_ACCOUNT, loginSchema, registerSchema } from '@plainlist/shared';
 import { pool } from '../../db/pool';
 import { signToken } from '../../middleware/auth';
 import { seedDefaultAiSettings } from '../ai-intake/settings';
@@ -35,16 +35,17 @@ export async function registerUser(payload: unknown): Promise<AuthSuccessRespons
     isAdmin: false,
   };
 
-  // 服务端配置了 AI_USER_DEFAULT_API_KEY 时，自动预置到该用户的 user_settings。
+  // 仅记录服务端默认配置引用，不复制密钥。
   // 失败不影响注册（AI 仍可走服务端 .env 兜底）。
   try {
     await seedDefaultAiSettings(user.id);
-  } catch (error) {
-    console.warn('[auth] failed to seed default AI settings for new user:', error);
+  } catch {
+    console.warn('[auth] failed to seed default AI settings for new user');
   }
 
   return {
     token: signToken(user),
+    userId: user.id,
     username: user.username,
     isAdmin: user.isAdmin,
   };
@@ -55,13 +56,13 @@ export async function authenticateUserCredentials(payload: unknown): Promise<Aut
   const [rows] = await pool.query('SELECT id, username, password, is_admin FROM users WHERE username = ?', [input.username]);
 
   if (!Array.isArray(rows) || rows.length === 0) {
-    throw serviceError(401, 'account not found');
+    throw serviceError(401, '用户名或密码错误。');
   }
 
   const user = rows[0] as { id: number; username: string; password: string; is_admin: number };
   const valid = await bcrypt.compare(input.password, user.password);
   if (!valid) {
-    throw serviceError(401, 'incorrect passphrase');
+    throw serviceError(401, '用户名或密码错误。');
   }
 
   return toAuthenticatedUser(user);
@@ -71,20 +72,13 @@ export async function loginUser(payload: unknown): Promise<AuthSuccessResponse> 
   const authenticatedUser = await authenticateUserCredentials(payload);
   return {
     token: signToken(authenticatedUser),
+    userId: authenticatedUser.id,
     username: authenticatedUser.username,
     isAdmin: authenticatedUser.isAdmin,
   };
 }
 
-export async function listAccounts(): Promise<AuthAccount[]> {
-  const [rows] = await pool.query('SELECT username, is_admin FROM users ORDER BY created_at');
-
-  if (!Array.isArray(rows)) {
-    return [];
-  }
-
-  return rows.map((row) => ({
-    username: String((row as { username: string }).username),
-    isAdmin: Boolean((row as { is_admin: number }).is_admin),
-  }));
+// Public compatibility endpoint. Never enumerate registered users or roles.
+export function listAccounts() {
+  return [{ username: DEMO_ACCOUNT.username }];
 }

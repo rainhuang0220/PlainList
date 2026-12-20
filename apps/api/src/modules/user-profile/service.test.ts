@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const query = vi.fn();
-vi.mock('../../db/pool', () => ({ pool: { query: (...args: unknown[]) => query(...args) } }));
+const db = vi.hoisted(() => ({
+  beginTransaction: vi.fn(), commit: vi.fn(), rollback: vi.fn(), release: vi.fn(), query: vi.fn(),
+}));
+vi.mock('../../db/pool', () => ({ pool: {
+  query: (...args: unknown[]) => query(...args), getConnection: async () => db,
+} }));
 
 import { analyzeUserProfile, loadProfileCorpus, updateUserProfileTrait } from './service';
 
@@ -23,6 +28,32 @@ function emptyQueries() {
 describe('user profile self-write and history scope', () => {
   beforeEach(() => {
     query.mockReset();
+    vi.clearAllMocks();
+    db.query.mockImplementation((...args) => query(...args));
+  });
+
+  it('keeps edits separate from newly computed suggestions', async () => {
+    query.mockResolvedValueOnce([{ affectedRows: 1 }]).mockResolvedValueOnce([[{
+      id: 4, trait_key: 'x', title: 'generated', manual_title: 'edited', user_summary: 'personal',
+      generated_summary: 'suggestion', impact_ratio: 0.1, manual_impact_ratio: 0, updated_at: '2026-01-01',
+    }]]).mockResolvedValueOnce([[]]);
+    const trait = await updateUserProfileTrait(user, { id: 4 }, { title: 'edited', impactRatio: 0 });
+    expect(query.mock.calls[0][0]).toMatch(/manual_title = .*manual_impact_ratio = /);
+    expect(trait).toMatchObject({ title: 'edited', impactRatio: 0, suggestedTitle: 'generated', suggestedImpactRatio: 0.1 });
+  });
+
+  it('rolls back the evidence replacement and records a redacted failure outside it', async () => {
+    emptyQueries();
+    db.query.mockImplementation(async (sql, params) => {
+      if (/INSERT INTO user_profile_runs/i.test(sql)) throw new Error('sensitive-content');
+      return query(sql, params);
+    });
+    await expect(analyzeUserProfile(user, {})).rejects.toThrow();
+    expect(db.query.mock.calls.some(([sql]) => /DELETE FROM user_profile_evidence/i.test(sql))).toBe(true);
+    expect(db.rollback).toHaveBeenCalledOnce();
+    expect(db.commit).not.toHaveBeenCalled();
+    expect(db.release).toHaveBeenCalledOnce();
+    expect(JSON.stringify(query.mock.calls)).not.toContain('sensitive-content');
   });
 
   it('loads all available history without a 60-day cutoff', async () => {
@@ -33,6 +64,8 @@ describe('user profile self-write and history scope', () => {
     expect(sql).toMatch(/daily_reviews/);
     expect(sql).toMatch(/chatgpt_daily_journals/);
     expect(sql).toMatch(/activity_facts/);
+    expect(sql).toContain('p.deleted_at IS NULL');
+    expect(sql).toContain('c.check_date < p.stopped_from');
     expect(sql).not.toMatch(/INTERVAL\s+60|DATE_SUB\s*\(/i);
     expect(sql).not.toMatch(/BETWEEN \? AND \?/);
   });

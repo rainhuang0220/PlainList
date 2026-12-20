@@ -28,3 +28,10 @@ describe('chatgpt activity reconcile contract', () => {
     }).success).toBe(false);
   });
 });
+
+it('accepts a status-only interruption without substituting zero conversation counters', async () => {
+  const { chatgptActivityProgressSchema } = await import('./chatgpt-activity');
+  expect(chatgptActivityProgressSchema.parse({ syncState: 'unavailable' })).toEqual({ syncState: 'unavailable' });
+  expect(chatgptActivityProgressSchema.safeParse({ syncState: 'complete' }).success).toBe(false);
+  expect(chatgptActivityProgressSchema.safeParse({ syncState: 'paused', path: '/folder' }).success).toBe(false);
+});

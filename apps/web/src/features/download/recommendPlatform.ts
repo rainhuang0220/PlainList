@@ -1,3 +1,5 @@
+import { isAndroid, isNativePlatform } from '@/shared/platform';
+
 export type DownloadRecommendation = 'macos' | 'android' | 'unknown';
 
 export const CANONICAL_DOWNLOAD_URL = 'https://plainlist.space/download';
@@ -15,14 +17,13 @@ export function isInstalledDesktopClient(): boolean {
 }
 
 export function isInstalledNativeClient(): boolean {
-  return document.documentElement.classList.contains('pl-native')
-    || /CapacitorHttp|capacitor/i.test(navigator.userAgent);
+  return isNativePlatform();
 }
 
 export function productDownloadHref(input?: { desktop?: boolean; android?: boolean }): string {
   const desktop = input?.desktop ?? (typeof window !== 'undefined' && isInstalledDesktopClient());
-  const android = input?.android ?? (typeof document !== 'undefined' && isInstalledNativeClient());
+  const android = input?.android ?? isAndroid();
   if (desktop) return `${CANONICAL_DOWNLOAD_URL}?client=desktop`;
   if (android) return `${CANONICAL_DOWNLOAD_URL}?client=android`;
-  return '/download';
+  return isInstalledNativeClient() ? CANONICAL_DOWNLOAD_URL : '/download';
 }

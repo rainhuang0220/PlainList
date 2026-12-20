@@ -1,2 +1,7 @@
 plugins/focus-bay/weights/*.pt filter=lfs diff=lfs merge=lfs -text
 data/widgets/**/weights/*.pt filter=lfs diff=lfs merge=lfs -text
+
+# Generated, content-hashed FishTime assets. Review scripts/fishtime sources.
+apps/web/electron/fishtime-web/assets/*.js binary
+apps/web/electron/fishtime-web/assets/*.css binary
+apps/web/scripts/fishtime/*.patch whitespace=-blank-at-eol

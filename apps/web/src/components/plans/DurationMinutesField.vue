@@ -23,26 +23,28 @@
     </div>
     <input
       class="dmf-input"
-      type="number"
-      min="1"
-      :max="MAX_MINUTES"
+      type="text"
+      :aria-label="t('plan.duration.custom_ph', '自定义分钟')"
+      :aria-invalid="invalid"
       inputmode="numeric"
       :value="customDisplay"
       :placeholder="t('plan.duration.custom_ph', '自定义分钟')"
       @input="onCustomInput"
+      @blur="touched = true"
     />
+    <small v-if="invalid && touched" class="apf-error" role="alert">请填写 1 至 1440 的整数分钟。</small>
   </div>
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18nStore } from '@/shared/i18n/useI18nStore'
 
 const PRESETS = [15, 30, 60, 120]
 const MAX_MINUTES = 24 * 60
 
 const props = defineProps({
-  modelValue: { type: Number, default: null },
+  modelValue: { type: [Number, String], default: null },
 })
 
 const emit = defineEmits(['update:modelValue'])
@@ -52,29 +54,34 @@ function t(key, fallback) {
   return i18n.t(key, fallback)
 }
 
-const customDisplay = computed(() => {
-  if (props.modelValue == null) return ''
-  if (PRESETS.includes(props.modelValue)) return ''
-  return String(props.modelValue)
+const customDisplay = ref(String(props.modelValue ?? ''))
+const touched = ref(false)
+const invalid = computed(() => customDisplay.value !== '' && (
+  !/^\d+$/.test(customDisplay.value)
+  || Number(customDisplay.value) < 1 || Number(customDisplay.value) > MAX_MINUTES
+))
+
+watch(() => props.modelValue, (value) => {
+  // Preserve the exact string being typed, including a partial preset prefix.
+  if (!invalid.value && customDisplay.value && Number(customDisplay.value) === value) return
+  customDisplay.value = String(value ?? '')
 })
 
 function selectPreset(minutes) {
+  touched.value = false
+  customDisplay.value = String(minutes ?? '')
   emit('update:modelValue', minutes)
 }
 
 function clear() {
-  emit('update:modelValue', null)
+  selectPreset(null)
 }
 
 function onCustomInput(event) {
-  const raw = String(event.target?.value ?? '').trim()
-  if (!raw) {
-    emit('update:modelValue', null)
-    return
-  }
-  const parsed = Number.parseInt(raw, 10)
-  if (!Number.isFinite(parsed) || parsed < 1 || parsed > MAX_MINUTES) return
-  emit('update:modelValue', parsed)
+  const raw = event.target.value
+  customDisplay.value = raw
+  // Keep invalid input distinguishable from an intentionally empty value.
+  emit('update:modelValue', !raw ? null : invalid.value ? raw : Number(raw))
 }
 </script>
 

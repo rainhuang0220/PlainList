@@ -1,7 +1,7 @@
 <template>
   <div ref="rootEl" class="relief3d-root">
     <div ref="plateEl" class="relief3d-plate">
-      <canvas ref="canvasEl" class="relief3d-canvas"></canvas>
+      <canvas ref="canvasEl" @webglcontextlost="emit('unavailable')" class="relief3d-canvas"></canvas>
       <div class="relief3d-labels" :class="{ shown: labelsShown }">
         <div
           v-for="item in labels"
@@ -35,6 +35,7 @@ const rootEl = ref<HTMLElement | null>(null);
 const plateEl = ref<HTMLElement | null>(null);
 const canvasEl = ref<HTMLCanvasElement | null>(null);
 const labelsShown = ref(false);
+const emit = defineEmits<{ unavailable: [] }>();
 const supported = ref(true);
 const fallbackText = ref('当前环境不支持 WebGL');
 const labels = ref<{ id: string; name: string; time: string; done: boolean; x: number; y: number; show: boolean }[]>([]);
@@ -148,7 +149,7 @@ let renderer: THREE.WebGLRenderer | null = null;
 let scene: THREE.Scene | null = null;
 let camera: THREE.PerspectiveCamera | null = null;
 let controls: OrbitControls | null = null;
-let pmrem: THREE.PMREMGenerator | null = null;
+let environment: THREE.WebGLRenderTarget | null = null;
 let terrain: THREE.Mesh | null = null;
 let scatterMeshes: THREE.InstancedMesh[] = [];
 let water: THREE.Mesh | null = null;
@@ -173,8 +174,15 @@ function initThree(): boolean {
   renderer.outputColorSpace = THREE.SRGBColorSpace;
 
   scene = new THREE.Scene();
-  pmrem = new THREE.PMREMGenerator(renderer);
-  scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const room = new RoomEnvironment();
+  try {
+    environment = pmrem.fromScene(room, 0.04);
+    scene.environment = environment.texture;
+  } finally {
+    room.dispose();
+    pmrem.dispose();
+  }
 
   camera = new THREE.PerspectiveCamera(32, 3 / 2, 0.1, 2000);
   camera.position.set(-6, 140, 58);
@@ -349,7 +357,7 @@ let resizeTimer = 0;
 
 onMounted(() => {
   if (!props.tasks.length) return;
-  if (!initThree()) { supported.value = false; return; }
+  if (!initThree()) { emit('unavailable'); supported.value = false; return; }
   resize();
   rebuild();
   animate();
@@ -365,6 +373,7 @@ onMounted(() => {
 watch(() => [props.dateKey, props.tasks], () => { labelsShown.value = false; rebuild(); }, { deep: true });
 
 onBeforeUnmount(() => {
+  window.clearTimeout(resizeTimer);
   cancelAnimationFrame(rafId);
   if (resizeObs) { resizeObs.disconnect(); resizeObs = null; }
   controls?.dispose();
@@ -372,7 +381,8 @@ onBeforeUnmount(() => {
   if (terrain) { terrain.geometry.dispose(); (terrain.material as THREE.Material).dispose(); }
   if (water) { water.geometry.dispose(); (water.material as THREE.Material).dispose(); }
   if (base) { base.geometry.dispose(); (base.material as THREE.Material).dispose(); }
-  pmrem?.dispose();
+  environment?.dispose();
+  environment = null;
   renderer?.dispose();
   renderer = null; scene = null; camera = null; controls = null; terrain = null;
 });

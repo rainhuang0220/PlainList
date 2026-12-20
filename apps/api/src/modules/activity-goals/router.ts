@@ -14,4 +14,4 @@ function respond(error: unknown, res: any): void {
 activityGoalsRouter.get('/', async (req, res) => { try { res.json(await listActivityGoals((req as AuthRequest).user, req.query.includeInactive !== 'false')); } catch (error) { respond(error, res); } });
 activityGoalsRouter.post('/', async (req, res) => { try { res.status(201).json(await createActivityGoal((req as AuthRequest).user, req.body)); } catch (error) { respond(error, res); } });
 activityGoalsRouter.patch('/:id', async (req, res) => { try { res.json(await updateActivityGoal((req as unknown as AuthRequest).user, req.params, req.body)); } catch (error) { respond(error, res); } });
-activityGoalsRouter.post('/:id/archive', async (req, res) => { try { res.json(await archiveActivityGoal((req as unknown as AuthRequest).user, req.params)); } catch (error) { respond(error, res); } });
+activityGoalsRouter.post('/:id/archive', async (req, res) => { try { res.json(await archiveActivityGoal((req as unknown as AuthRequest).user, req.params, req.body)); } catch (error) { respond(error, res); } });

@@ -2,6 +2,7 @@ export interface ReminderPlanLike {
   id: number;
   type: 'habit' | 'todo';
   name: string;
+  done?: boolean;
   time: string; // HH:MM
   scheduledDate?: string | null; // YYYY-MM-DD
 }
@@ -17,6 +18,6 @@ export interface ReminderScheduleItem {
 
 export interface NotificationScheduler {
   requestPermission(): Promise<boolean>;
-  syncFromPlans(plans: ReminderPlanLike[]): Promise<void>;
-  clearAll(): Promise<void>;
+  syncFromPlans(plans: ReminderPlanLike[], userId: number): Promise<void>;
+  clearAll(userId: number): Promise<void>;
 }

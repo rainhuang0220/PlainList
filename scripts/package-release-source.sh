@@ -7,28 +7,20 @@ if [[ $# -ne 1 ]]; then
 fi
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+commit="$(node "$repo_root/scripts/release.mjs" begin)"
 mkdir -p "$(dirname "$1")"
-output_dir="$(cd "$(dirname "$1")" && pwd)"
-output_path="${output_dir}/$(basename "$1")"
+output_path="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+archive="$(mktemp "${output_path}.XXXXXX")"
+trap 'rm -f "$archive"' EXIT
 
-tar_excludes=(
-  --exclude='.git'
-  --exclude='node_modules'
-  --exclude='.release-artifacts'
-  --exclude='._*'
-  --exclude='.DS_Store'
-  --exclude='__MACOSX'
-)
-
-if [[ "$output_path" == "$repo_root/"* ]]; then
-  tar_excludes+=("--exclude=${output_path#"$repo_root/"}")
-fi
-
-COPYFILE_DISABLE=1 tar --format ustar -C "$repo_root" -czf "$output_path" "${tar_excludes[@]}" .
-
-if tar -tzf "$output_path" | grep -E '(^|/)(\._[^/]*|\.DS_Store|__MACOSX)(/|$)' >/dev/null; then
-  echo "refusing release archive containing macOS metadata: $output_path" >&2
+# Use the verified tree, never the working directory with ignored signing files and local data.
+(cd "$repo_root" && git archive --format=tar.gz "$commit") > "$archive"
+if ! tar -tzf "$archive" | awk '
+  /(^|\/)(\._[^\/]*|\.DS_Store|__MACOSX|\.env|keystore\.properties|[^\/]*\.(jks|keystore))(\/|$)/ { unsafe = 1 }
+  END { exit unsafe }
+'; then
+  echo "refusing invalid release archive or local metadata and secrets" >&2
   exit 1
 fi
-
-echo "created clean release archive: $output_path"
+mv "$archive" "$output_path"
+echo "created release archive from $commit: $output_path"

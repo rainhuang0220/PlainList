@@ -21,10 +21,13 @@
           data-1p-ignore="true"
           data-lpignore="true"
           data-form-type="other"
+          @beforeinput="onBeforeInput"
+          @paste="passwordGate.markTouched()"
+          @compositionend="passwordGate.markTouched()"
           @keydown="onKeyDown"
         >
         <button
-          v-if="isPasswordState && isNarrow"
+          v-if="isPasswordState"
           type="button"
           class="term-reveal"
           @click.stop="toggleRevealPassphrase"
@@ -33,11 +36,13 @@
         </button>
       </div>
     </div>
+    <button type="button" class="term-graphic" :disabled="submitting" @click.stop="emit('graphic')">图形登录</button>
+    <slot />
   </div>
 </template>
 
 <script setup lang="ts">
-import type { AuthAccount, AuthSuccessResponse } from '@plainlist/shared';
+import type { AuthSuccessResponse } from '@plainlist/shared';
 import { DEMO_ACCOUNT } from '@plainlist/shared';
 import { nextTick, onMounted, onUnmounted, ref } from 'vue';
 import {
@@ -71,7 +76,7 @@ const emit = defineEmits<{
 }>();
 
 const auth = useAuthStore();
-const { get, post } = useApi();
+const { post } = useApi();
 
 const inputEl = ref<HTMLInputElement | null>(null);
 const lines = ref<TerminalLine[]>([]);
@@ -200,7 +205,7 @@ function helpLines(): TerminalLine[] {
     { text: '', type: '' },
     { text: '  commands:', type: 'out' },
     { text: '    cd <name>      log in to an existing account', type: 'out' },
-    { text: '    ls             list all accounts', type: 'out' },
+    { text: '    ls             show the public demo account', type: 'out' },
     { text: '    new <name>     create a new account', type: 'out' },
     { text: '    pl onboard      guided account setup', type: 'out' },
     { text: '    pl guide        open the visual product guide', type: 'out' },
@@ -226,19 +231,6 @@ function showWelcome() {
       }
     }, index * 20);
   });
-}
-
-async function listAccounts(options?: { quiet?: boolean }) {
-  try {
-    return await get<AuthAccount[]>('/auth/accounts');
-  } catch (error) {
-    if (!options?.quiet) {
-      const message = error instanceof Error ? error.message : 'network error';
-      print(`  could not reach accounts API (${message}).`, 'err');
-      print('  check your connection / API base, then try ls again.', 'out');
-    }
-    return null;
-  }
 }
 
 function freezeInput(value: string) {
@@ -270,7 +262,7 @@ function isValidUsername(value: string) {
 }
 
 async function completeAuth(response: AuthSuccessResponse, username: string, messageLines: string[]) {
-  await auth.setAuth(response.token, username, response.isAdmin);
+  await auth.setAuth(response.token, username, response.isAdmin, response.userId);
   messageLines.forEach((line) => print(line, 'ok'));
   print('  opening dashboard...', 'out');
   closing.value = true;
@@ -320,14 +312,6 @@ async function handleNameEntry(value: string) {
   startPasswordPrompt('new-pass');
   print('  set a passphrase (at least 3 chars):', 'out');
 
-  const accounts = await listAccounts({ quiet: true });
-  if (state.value !== 'new-pass' && state.value !== 'new-pass-confirm') {
-    return;
-  }
-  if (accounts?.some((account) => account.username === normalized)) {
-    print(`  "${normalized}" is already taken.`, 'err');
-    resetState();
-  }
 }
 
 async function loginDemoAccount() {
@@ -378,7 +362,7 @@ async function handleRegistration(value: string) {
 }
 
 async function executeCommand(rawValue: string) {
-  const value = rawValue.startsWith('pl ') ? rawValue.slice(3).trim() : rawValue;
+  const value = !passwordRoutingActive() && !state.value && rawValue.startsWith('pl ') ? rawValue.slice(3).trim() : rawValue;
 
   if (ownsLoginPassword(loginSession.value) || state.value === 'passphrase') {
     if (loginSession.value.phase === 'authenticating') {
@@ -434,16 +418,7 @@ async function executeCommand(rawValue: string) {
   }
 
   if (value === 'ls') {
-    const accounts = await listAccounts();
-    if (!accounts) return;
-    if (accounts.length > 0) {
-      print(
-        `  accounts: ${accounts.map((account) => account.username).join(', ')}`,
-        'out',
-      );
-    } else {
-      print('  no accounts yet.', 'out');
-    }
+    print(`  demo: ${DEMO_ACCOUNT.username}`, 'out');
     return;
   }
 
@@ -496,13 +471,7 @@ async function executeCommand(rawValue: string) {
   }
 
   if (value === 'cd') {
-    const accounts = await listAccounts();
-    if (!accounts) return;
-    if (accounts.length > 0) {
-      print(`  accounts: ${accounts.map((account) => account.username).join(', ')}`, 'out');
-    } else {
-      print('  no accounts yet.', 'out');
-    }
+    print(`  demo: ${DEMO_ACCOUNT.username}`, 'out');
     print('  usage: cd <name>', 'out');
     return;
   }
@@ -526,7 +495,16 @@ async function executeCommand(rawValue: string) {
   print('  type help for available commands.', 'out');
 }
 
+const submitting = ref(false);
+function onBeforeInput(event: InputEvent) {
+  if (event.isTrusted && /^(insertText|insertFromPaste|delete|insertCompositionText)/.test(event.inputType)) {
+    passwordGate.markTouched();
+  }
+}
+
 async function onKeyDown(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  if (passwordRoutingActive() && ['ArrowUp', 'ArrowDown'].includes(event.key)) return;
   if (passwordRoutingActive() && isPasswordEditKey(event)) {
     passwordGate.markTouched();
   }
@@ -552,22 +530,16 @@ async function onKeyDown(event: KeyboardEvent) {
     return;
   }
 
-  if (event.key === 'Tab' && passwordRoutingActive()) {
-    event.preventDefault();
-    revealPassphrase.value = !revealPassphrase.value;
-    return;
-  }
-
   if (event.key !== 'Enter') {
     return;
   }
 
-  if (loginSession.value.phase === 'authenticating') {
-    event.preventDefault();
+  event.preventDefault();
+  if (event.repeat || submitting.value || loginSession.value.phase === 'authenticating') {
     return;
   }
 
-  const value = inputValue.value.trim();
+  const value = passwordRoutingActive() ? inputValue.value : inputValue.value.trim();
   if (!value) {
     return;
   }
@@ -588,7 +560,12 @@ async function onKeyDown(event: KeyboardEvent) {
   }
 
   inputValue.value = '';
-  await executeCommand(value);
+  submitting.value = true;
+  try {
+    await executeCommand(value);
+  } finally {
+    submitting.value = false;
+  }
   nextTick(scrollToBottom);
 }
 

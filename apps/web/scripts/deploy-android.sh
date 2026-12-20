@@ -29,6 +29,8 @@ SSH_OPTS=(
 
 [[ -f "$APK" ]] || { echo "missing $APK — run mobile:android:release first"; exit 1; }
 
+node "${ROOT_DIR}/scripts/release.mjs" check "$APK"
+
 ssh "${SSH_OPTS[@]}" "$SERVER" \
   "sudo -n mkdir -p '${REMOTE_ROOT}' && \
    sudo -n chown -R www:www '${REMOTE_ROOT}'"

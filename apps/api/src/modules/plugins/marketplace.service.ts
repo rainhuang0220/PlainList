@@ -8,7 +8,6 @@ import type {
   UserPluginRecord,
 } from '@plainlist/shared';
 import { pool } from '../../db/pool';
-import { installWidget, uninstallWidget } from './widgetRunner';
 
 function serviceError(status: number, message: string): Error & { status: number } {
   return Object.assign(new Error(message), { status });
@@ -208,13 +207,15 @@ export async function unpublishPlugin(pluginId: string): Promise<void> {
 
 export async function getUserPlugins(userId: number): Promise<UserPluginRecord[]> {
   const [rows] = await pool.query(
-    `SELECT plugin_id, version, enabled, settings, installed_at
-     FROM user_plugins WHERE user_id = ?`,
+    `SELECT u.plugin_id, u.version, u.enabled, u.settings, u.installed_at, p.name, p.category
+     FROM user_plugins u JOIN plugins p ON p.id = u.plugin_id WHERE u.user_id = ?`,
     [userId],
   );
 
   return (rows as any[]).map((row) => ({
     pluginId: row.plugin_id,
+    name: row.name,
+    category: row.category,
     version: row.version,
     enabled: Boolean(row.enabled),
     settings: row.settings ? (typeof row.settings === 'string' ? JSON.parse(row.settings) : row.settings) : {},
@@ -241,14 +242,6 @@ export async function installMarketplacePlugin(userId: number, pluginId: string)
     `UPDATE plugins SET download_count = download_count + 1 WHERE id = ?`,
     [pluginId],
   );
-
-  // Start widget sidecar if this is a widget plugin with a local source or repo
-  if (detail.category === 'widget') {
-    const manifest = await getLatestManifest(pluginId);
-    if (manifest?.sourcePath || detail.repoUrl) {
-      await installWidget(pluginId, { sourcePath: manifest?.sourcePath, repoUrl: detail.repoUrl });
-    }
-  }
 }
 
 export async function uninstallMarketplacePlugin(userId: number, pluginId: string): Promise<void> {
@@ -256,12 +249,6 @@ export async function uninstallMarketplacePlugin(userId: number, pluginId: strin
     `DELETE FROM user_plugins WHERE user_id = ? AND plugin_id = ?`,
     [userId, pluginId],
   );
-
-  // Stop and remove widget sidecar if applicable
-  const detail = await getPluginDetail(pluginId);
-  if (detail?.category === 'widget') {
-    uninstallWidget(pluginId);
-  }
 }
 
 export async function togglePluginEnabled(userId: number, pluginId: string, enabled: boolean): Promise<void> {

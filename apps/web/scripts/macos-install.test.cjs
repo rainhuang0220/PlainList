@@ -6,8 +6,8 @@ const { spawn, spawnSync } = require('node:child_process');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
+const { version } = require('../package.json');
 const helper = join(__dirname, 'macos-install.command');
-const forensicBroken = '/tmp/plainlist-forensics-20260904-170327/PlainList.app';
 const CORRECT_PASSWORD = 'correct-password';
 
 function runHelper(env, cwd, stdinText) {
@@ -85,7 +85,7 @@ test('helper file exists for the DMG installer', () => {
   assert.equal(existsSync(helper), true);
   const text = require('node:fs').readFileSync(helper, 'utf8');
   assert.match(text, /CFBundleShortVersionString/);
-  assert.match(text, /2\.5\.2/);
+  assert.ok(text.includes(`PRODUCT_VERSION="${version}"`));
   const authAt = text.indexOf('请输入 Mac 登录密码');
   const verifyAt = text.indexOf('codesign --verify --deep --strict');
   const copyAt = text.indexOf('正在复制');
@@ -104,16 +104,18 @@ test('helper file exists for the DMG installer', () => {
   assert.ok(successAt > replaceAt);
 });
 
-test('fail-closed: linker-signed 2.5.0 does not replace an existing destination', async () => {
-  assert.equal(existsSync(forensicBroken), true, 'forensic 2.5.0 app must remain for this test');
+test('fail-closed: invalid signature does not replace an existing destination', async () => {
   const work = await mkdtemp(join(tmpdir(), 'plainlist-helper-qa-'));
   const destRoot = await mkdtemp(join(tmpdir(), 'plainlist-helper-dest-'));
   const dest = join(destRoot, 'PlainList.app');
   try {
     await mkdir(dest, { recursive: true });
     await writeFile(join(dest, 'SENTINEL'), 'keep-me\n');
+    const src = await makeStubApp(join(work, 'src'), version);
+    await writeFile(join(src, 'Contents', 'MacOS', 'PlainList'), '#!/bin/bash\nexit 1\n');
     const result = await runHelper({
-      PLAINLIST_INSTALL_SRC: forensicBroken,
+      PLAINLIST_INSTALL_SRC: src,
+      PLAINLIST_INSTALL_SKIP_LAUNCH: '1',
       PLAINLIST_INSTALL_DEST: dest,
     }, work);
     assert.notEqual(result.code, 0);
@@ -128,7 +130,7 @@ test('fail-closed: linker-signed 2.5.0 does not replace an existing destination'
 
 test('auth case A: correct first attempt installs', async () => {
   const work = await mkdtemp(join(tmpdir(), 'pl-auth-a-'));
-  const src = await makeStubApp(join(work, 'src'), '2.5.2');
+  const src = await makeStubApp(join(work, 'src'), version);
   const dest = join(work, 'dest', 'PlainList.app');
   const sudo = await makeFakeSudo(work);
   try {
@@ -147,7 +149,7 @@ test('auth case A: correct first attempt installs', async () => {
 
 test('auth case B: wrong then correct retries and installs', async () => {
   const work = await mkdtemp(join(tmpdir(), 'pl-auth-b-'));
-  const src = await makeStubApp(join(work, 'src'), '2.5.2');
+  const src = await makeStubApp(join(work, 'src'), version);
   const dest = join(work, 'dest', 'PlainList.app');
   const sudo = await makeFakeSudo(work);
   try {
@@ -166,7 +168,7 @@ test('auth case B: wrong then correct retries and installs', async () => {
 
 test('auth case C: two wrong then correct installs', async () => {
   const work = await mkdtemp(join(tmpdir(), 'pl-auth-c-'));
-  const src = await makeStubApp(join(work, 'src'), '2.5.2');
+  const src = await makeStubApp(join(work, 'src'), version);
   const dest = join(work, 'dest', 'PlainList.app');
   const sudo = await makeFakeSudo(work);
   try {
@@ -186,7 +188,7 @@ test('auth case C: two wrong then correct installs', async () => {
 
 test('auth case D: three wrong passwords fail closed', async () => {
   const work = await mkdtemp(join(tmpdir(), 'pl-auth-d-'));
-  const src = await makeStubApp(join(work, 'src'), '2.5.2');
+  const src = await makeStubApp(join(work, 'src'), version);
   const destRoot = join(work, 'dest');
   const dest = join(destRoot, 'PlainList.app');
   await mkdir(dest, { recursive: true });
@@ -210,7 +212,7 @@ test('auth case D: three wrong passwords fail closed', async () => {
 
 test('auth case E: password-looking input is never executed as a command', async () => {
   const work = await mkdtemp(join(tmpdir(), 'pl-auth-e-'));
-  const src = await makeStubApp(join(work, 'src'), '2.5.2');
+  const src = await makeStubApp(join(work, 'src'), version);
   const dest = join(work, 'dest', 'PlainList.app');
   await mkdir(dest, { recursive: true });
   await writeFile(join(dest, 'SENTINEL'), 'keep-me\n');
@@ -235,7 +237,7 @@ test('auth case E: password-looking input is never executed as a command', async
 
 test('auth case F: EOF cancels without touching destination', async () => {
   const work = await mkdtemp(join(tmpdir(), 'pl-auth-f-'));
-  const src = await makeStubApp(join(work, 'src'), '2.5.2');
+  const src = await makeStubApp(join(work, 'src'), version);
   const dest = join(work, 'dest', 'PlainList.app');
   await mkdir(dest, { recursive: true });
   await writeFile(join(dest, 'SENTINEL'), 'keep-me\n');

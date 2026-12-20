@@ -16,3 +16,14 @@ describe('persistent daily digest', () => {
    expect(result.status).toBe('ready'); expect(result.cached).toBe(true); expect(chatComplete).not.toHaveBeenCalled();
  });
 });
+
+it('decodes mysql JSON objects and rejects broken cache rows without replaying old content', async () => {
+  const hash = canonicalHash({ promptVersion: 'daily-v1', facts: [] });
+  const content = { dateKey: '2026-08-30', mainProgress: 'one', outputs: [], learnings: [], unresolved: [], evidenceFactIds: [] };
+  for (const value of [content, JSON.stringify(content), { ...content, outputs: true }, '{bad', null]) {
+    query.mockResolvedValueOnce([[]]).mockResolvedValueOnce([[{ status: 'ready', input_hash: hash, content: value }]]);
+    const result = await generateDailyDigest(user, '2026-08-30');
+    expect(result.cached).toBe(value === content || value === JSON.stringify(content));
+    expect(result.content).toEqual(result.cached ? content : undefined);
+  }
+});

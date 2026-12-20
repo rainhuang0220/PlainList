@@ -67,7 +67,7 @@ plainlist/
 │  ├─ db/                     # migrations / seeds / schema snapshot
 │  └─ config/                 # 共享 tsconfig / eslint config
 ├─ plugins/                   # widget 插件源码（focus-bay）
-├─ data/widgets/              # widget 运行缓存（gitignored，每机独立）
+├─ data/widgets/              # FishTime 子模块（可选，独立运行）
 ├─ deploy/                    # fail2ban 配置（filter / jail）
 └─ docs/                      # architecture / plugins / health-check / fail2ban / 参赛说明
 ```
@@ -103,7 +103,8 @@ rainhuang        # 下一行提示 passphrase 时输入密码
 ```
 > 也可直接输入 `cd rainhuang`（`pl ` 前缀可省略）。账号信息：用户名 `rainhuang`，密码 `rainhuang`。
 ### AI 速记默认 Key（推荐部署方配置）
-为避免评委在演示时手动填 API Key，服务端可在 `apps/api/.env` 集中配置一组默认 Key，**注册时自动写入该用户的 `user_settings.ai_settings`**：
+在 `apps/api/.env` 配置新用户和演示账号共用的模型。注册和 `db:seed` 只在 `user_settings.ai_settings` 中保存预设引用，默认密钥始终由服务端在调用模型时读取。
+
 | 变量 | 作用 |
 |---|---|
 | `AI_USER_DEFAULT_API_KEY` | DashScope / SiliconFlow 等的 API Key（**唯一必填项**） |
@@ -111,8 +112,13 @@ rainhuang        # 下一行提示 passphrase 时输入密码
 | `AI_USER_DEFAULT_MODEL` | 速记 + 画像共用模型，如 `qwen3.7-plus` |
 | `AI_USER_DEFAULT_INTAKE_MODEL` | 仅速记用更快模型；留空则与上面一致 |
 | `AI_USER_DEFAULT_PROVIDER` | `openai` 或 `anthropic`（默认 `openai`） |
-> 留空 = 不预置，仍走 `AI_REVIEW_API_KEY` 服务端兜底（已有逻辑）。
-> Demo 用户（`admin/admin`）会在 `npm run db:seed` 时被一并写入。
+
+若未设置预设密钥或用户清除了个人配置，系统回退到 `AI_REVIEW_API_KEY`。快速填充只修改草稿，测试连接不会保存设置。使用个人密钥时，更换协议或接口地址需要重新输入密钥。
+
+**旧版升级**　在轮换密钥前，用升级前的 `AI_USER_DEFAULT_API_KEY` 和 `AI_REVIEW_API_KEY` 环境配置运行 `npm run db:migrate`。迁移仅转换密钥完全匹配的旧副本，保留个人密钥和预设用户的有效模型、超时选择。旧版可能已经向客户端返回了默认密钥，请在升级后撤销旧密钥并替换。若先前已轮换，可仅为迁移进程提供旧配置并重复执行。无法取得旧密钥时，程序不能可靠地区分旧副本和个人密钥。
+
+升级前请参阅 [3.0.0 首轮重构升级与验收](docs/3.0.0-p0-upgrade.md)，核对计划收据表、桌面资料库授权与插件运行方式。
+
 ## 常用命令
 ```bash
 # 开发
@@ -125,6 +131,8 @@ npm run build            # 顺序构建 shared → api → web
 npm run lint
 npm run test
 npm run typecheck
+# 浏览器回归需要已构建的 Web 和 Playwright Chromium，可用 CHROMIUM_EXECUTABLE_PATH 指向本机浏览器
+npm run test:browser
 # 数据库
 npm run db:migrate
 npm run db:seed
@@ -170,26 +178,9 @@ POST /api/ai-intake
 | `fishtime` | widget | 应用使用时长追踪（实时监控活动窗口、图表、XLSX/CSV/PDF 导出） |
 | `focus-bay` | widget | YOLO26n 手机监测：摄像头对准桌面，检测到手机即计为分心，统计专注时长与连击 |
 ### widget 如何运行？
-```text
-用户在插件市场点击安装
-  → API installWidget() 确保本地有代码
-      · focus-bay：从仓库内 plugins/focus-bay 复制（manifest.sourcePath，无需 git）
-      · fishtime：首次 git clone 到 data/widgets/fishtime/（manifest.repoUrl）
-  → 执行 start.sh 在独立端口启动 sidecar 进程
-  → 前端导航栏出现 widget 按钮
-  → 点击后用 iframe 加载 manifest.widgetUrl
-```
-**缓存复用**：代码缓存在 `data/widgets/<id>/`，再次安装或 API 重启时**复用缓存**，只执行 `start.sh`。需要更新 git 类 widget 代码时：
-```bash
-WIDGET_UPDATE=1 npm run dev:api
-```
-### 不用 git clone 的办法
-按优先级：
-1. **manifest `sourcePath`**：widget 源码直接放在仓库 `plugins/<id>/`，安装时复制（focus-bay 已采用此方式）
-2. **手动 vendoring**：把 widget 仓库解压到 `data/widgets/<id>/`，确保有 `start.sh`
-3. **Release 包**：manifest 增加 `archiveUrl` + `archiveSha256`，下载校验解压（适合生产，待实现）
-4. **纯前端 widget**：静态页放进 `apps/web/public/widgets/`，用相对 URL，无子进程
-更完整的插件生态方向见 [docs/plugins.md](docs/plugins.md)。
+
+市场安装只影响账号订阅与下载统计。启用后，导航栏里的插件按钮会打开对应面板。Web 版 FishTime 和本地 Focus Bay 需要由设备或服务负责人独立运行，见 [插件运行与升级](docs/plugins.md)。旧版 Focus Bay 需同步更新以提供面板检查所需的就绪标识。桌面版保留自带 FishTime。
+
 ## 健康检查
 `GET /api/health` 返回 `{ "ok": true }`。
 用途：确认 API 进程已启动、端口可达；Docker / K8s / 负载均衡的**存活探针（liveness）**；部署脚本在拉起前端前探测后端是否 ready。
@@ -230,7 +221,7 @@ npm run deploy:android -w @plainlist/web
 若你之前用 `PlainList/` 或 `PlainList-original/`：
 1. 确认 MySQL 数据可复用（表结构兼容，可直接连同一库）
 2. 把 `apps/api/.env` 复制到本目录对应位置
-3. 若有 widget 缓存，可复制 `data/widgets/` 过来
+3. 如需外部插件，参照 [插件运行与升级](docs/plugins.md) 核对独立实例
 4. 删除旧的 `PlainList/`、`PlainList-original/` 子目录即可
 ## 设计取舍
 - 前后端分别构建与部署；API **不再**托管前端静态文件（比 original 更清晰）

@@ -16,3 +16,11 @@ describe('activity goal contract', () => {
     })).toThrow();
   });
 });
+
+it('requires a positive caller version without defaulting omitted fields in PATCH', async () => {
+  const { updateActivityGoalSchema } = await import('./activity-goals');
+  expect(updateActivityGoalSchema.safeParse({ title: 'next' }).success).toBe(false);
+  const change = { title: 'next', version: 4 };
+  expect(updateActivityGoalSchema.parse(change)).toEqual(change);
+  expect(updateActivityGoalSchema.safeParse({ version: 0, status: 'archived' }).success).toBe(false);
+});

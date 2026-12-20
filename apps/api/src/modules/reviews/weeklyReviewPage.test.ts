@@ -246,3 +246,23 @@ describe('mergeClosedWeeklyHistory', () => {
     expect(weekly.map((item) => item.weekStart)).toEqual(['2026-08-24', '2026-08-17']);
   });
 });
+
+it('only composes missing diary weeks which can enter the visible closed history', async () => {
+  const { completeClosedHistory } = await import('./weeklyReviewPage');
+  const composed: string[] = [];
+  const result = await completeClosedHistory({
+    asOf: '2026-09-02', historicalStart: '2026-08-01', limit: 2,
+    snapshots: [{ weekStart: '2026-08-24', weekEnd: '2026-08-30', reviewAsOfDate: '2026-08-31', status: 'ready', narrativeMarkdown: 'saved' }],
+    cached: [],
+  }, [
+    { weekStart: '2026-08-31', weekEnd: '2026-09-06' },
+    { weekStart: '2026-08-24', weekEnd: '2026-08-30' },
+    { weekStart: '2026-08-17', weekEnd: '2026-08-23' },
+    { weekStart: '2026-08-10', weekEnd: '2026-08-16' },
+  ], async week => {
+    composed.push(week.weekStart);
+    return { ...week, status: 'ready', reviewAsOfDate: '2026-08-24', narrativeMarkdown: 'composed' };
+  });
+  expect(composed).toEqual(['2026-08-17']);
+  expect(result.map(week => week.weekStart)).toEqual(['2026-08-24', '2026-08-17']);
+});

@@ -1,15 +1,23 @@
 <template>
   <div class="weekly-insight">
+    <p class="muted">仅显示最近 7 个已有洞察的完整自然周（周一至周日）。本周进度请查看周进展回顾。</p>
+    <p v-if="sync" class="muted" role="status">{{ sync.headline }} · {{ sync.body }}</p>
+    <p v-if="activity.connectionError" class="muted" role="alert">
+      连接状态暂不可用。<button type="button" :disabled="loading" @click="load">重试</button>
+    </p>
     <p v-if="loading" class="muted">正在读取周度洞察…</p>
-    <p v-else-if="error" class="muted">暂时无法读取历史记录，请稍后重试。</p>
+    <p v-else-if="error" class="muted" role="alert">
+      暂时无法读取历史记录。<button type="button" @click="load">重新读取</button>
+    </p>
 
-    <div v-else class="frame">
+    <div v-if="weekly.length || (!loading && !error)" class="frame">
       <div v-if="weekly.length" class="weeks" role="navigation" aria-label="历史周">
         <button
           v-for="week in weekly"
           :key="week.weekStart"
           type="button"
           :class="{ active: selectedWeek === week.weekStart }"
+          :aria-pressed="selectedWeek === week.weekStart"
           @click="selectedWeek = week.weekStart"
         >
           {{ presentWeekRange(week.weekStart, week.weekEnd) }}
@@ -22,24 +30,27 @@
           <div class="prose" v-html="renderSafeMarkdown(selectedWeekly.narrativeMarkdown || selectedWeekly.content?.summary || '')" />
         </template>
         <div v-else>
-          <p class="muted">{{ emptyWeekly.title }}</p>
-          <p v-if="emptyWeekly.body" class="muted">{{ emptyWeekly.body }}</p>
+          <p v-if="sync || activity.connectionError" class="muted">暂时没有可阅读的周度洞察。</p>
+          <p v-else class="muted">{{ emptyWeekly.title }}</p>
+          <p v-if="!sync && !activity.connectionError && emptyWeekly.body" class="muted">{{ emptyWeekly.body }}</p>
         </div>
       </article>
     </div>
   </div>
 </template>
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { renderSafeMarkdown } from '@/features/chatgpt-activity/safeMarkdown';
 import { presentAiJournalEmpty, presentWeekRange } from '@/features/chatgpt-activity/presentAiJournal';
 import { applyWeeklyReaderScrollReset } from '@/features/chatgpt-activity/resetWeeklyReaderScroll';
 import { selectVisibleClosedWeeks } from '@/features/chatgpt-activity/selectVisibleClosedWeeks';
+import { useActivityStatus } from '@/features/chatgpt-activity/useActivityStatus';
 import { useChatgptActivityStore } from '@/features/chatgpt-activity/useChatgptActivityStore';
 import { useReviewsStore } from '@/features/reviews/model/useReviewsStore';
 
 const reviews = useReviewsStore();
 const activity = useChatgptActivityStore();
+const sync = useActivityStatus();
 const loading = ref(true);
 const error = ref('');
 const selectedWeek = ref('');
@@ -63,17 +74,31 @@ watch(selectedWeek, async (week, prev) => {
   applyWeeklyReaderScrollReset(readerRef.value, week, prev);
 });
 
-onMounted(async () => {
-  try {
-    await activity.fetchConnection().catch(() => {});
-    const result = await reviews.fetchWeeklyHistory();
-    weekly.value = selectVisibleClosedWeeks(result.weekly ?? []);
-    if (weekly.value[0]) selectedWeek.value = weekly.value[0].weekStart;
-  } catch {
+let read = 0;
+async function load() {
+  const current = ++read;
+  loading.value = true;
+  error.value = '';
+  const [, history] = await Promise.allSettled([activity.fetchConnection(), reviews.fetchWeeklyHistory()]);
+  if (current !== read) return;
+  loading.value = false;
+  if (history.status === 'rejected') {
     error.value = 'unavailable';
-  } finally {
-    loading.value = false;
+    return;
   }
+  weekly.value = selectVisibleClosedWeeks(history.value.weekly ?? []);
+  if (!weekly.value.some(week => week.weekStart === selectedWeek.value)) {
+    selectedWeek.value = weekly.value[0]?.weekStart ?? '';
+  }
+}
+
+onMounted(() => {
+  void load();
+  window.addEventListener('chatgpt-activity:synced', load);
+});
+onUnmounted(() => {
+  read++;
+  window.removeEventListener('chatgpt-activity:synced', load);
 });
 </script>
 <style scoped>
@@ -163,6 +188,8 @@ onMounted(async () => {
   margin-top: 8px;
 }
 @media (max-width: 768px) {
+  .weeks button, .muted button { min-height: 44px; }
+  .weekly-insight { overflow-wrap: anywhere; }
   .frame {
     flex-direction: column;
   }

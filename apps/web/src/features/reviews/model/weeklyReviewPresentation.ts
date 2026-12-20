@@ -28,14 +28,19 @@ export function presentWeeklyReview(
     if (result.notice === 'preparing') {
       return t('week.summary.preparing', '本期回顾正在准备');
     }
+    if (result.status === 'no_provider') return t('week.summary.no_provider', '尚未配置回顾模型');
+    if (result.status === 'no_data') return t('week.summary.no_data', '还没有可回顾的记录');
+    if (result.status === 'pending' || result.status === 'generating') {
+      return t('week.summary.updating', '本期回顾正在更新');
+    }
     return t('week.summary.unavailable', '本期回顾暂不可用');
   };
 
-  if (result.status === 'ready' && result.content) {
+  if (result.status === 'ready' && (result.content || result.page)) {
     return {
       status: 'ready',
-      summary: result.content,
-      message: result.fallback ? messageForNotice() : '',
+      summary: result.content ?? null,
+      message: result.fallback || result.notice ? messageForNotice() : '',
     };
   }
 

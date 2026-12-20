@@ -1,16 +1,19 @@
-import { Router } from 'express';
+import { Router, type Response } from 'express';
 import { ZodError } from 'zod';
 import { authMiddleware, type AuthRequest } from '../../middleware/auth';
 import { getDurationChartPrefs, upsertDurationChartPrefs } from './service';
 
-function respondError(error: unknown, res: any): void {
+function respondError(error: unknown, res: Response): void {
   if (error instanceof ZodError) {
     res.status(400).json({ error: 'invalid request payload' });
     return;
   }
 
-  const status = typeof error === 'object' && error && 'status' in error ? Number((error as { status: number }).status) : 500;
-  res.status(status).json({ error: error instanceof Error ? error.message : 'server error' });
+  if (error instanceof Error && 'status' in error && error.status === 409) {
+    res.status(409).json({ error: error.message });
+    return;
+  }
+  res.status(500).json({ error: 'server error' });
 }
 
 export const durationPrefsRouter = Router();

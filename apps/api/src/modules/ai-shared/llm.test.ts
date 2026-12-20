@@ -62,3 +62,31 @@ describe('chatComplete timeout boundary', () => {
     await assertion;
   });
 });
+
+describe.each(['openai', 'anthropic'] as const)('%s credential handling', (provider) => {
+  const config = {
+    provider, baseUrl: 'https://api.example/v1', model: 'model', timeoutMs: 30000,
+    apiKey: 'synthetic-provider-key', source: 'server' as const, anthropicVersion: '2023-06-01',
+  };
+  const request = { system: 'test', user: 'ping' };
+
+  it('blocks redirects and removes a reflected credential from model output', async () => {
+    const fetch = vi.fn().mockResolvedValue(Response.json({
+      choices: [{ message: { content: config.apiKey } }],
+      content: [{ type: 'text', text: config.apiKey }],
+    }));
+    vi.stubGlobal('fetch', fetch);
+    const result = await chatComplete(config, request);
+    expect(result.text).not.toContain(config.apiKey);
+    expect(fetch.mock.calls[0][1].redirect).toBe('error');
+  });
+
+  it('does not relay server credential errors verbatim', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({
+      error: { message: 'Rejected ' + config.apiKey },
+    }, { status: 401 })));
+    await expect(chatComplete(config, request)).rejects.toMatchObject({
+      status: 502, message: expect.not.stringContaining(config.apiKey),
+    });
+  });
+});

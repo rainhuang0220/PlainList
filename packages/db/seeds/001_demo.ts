@@ -57,40 +57,17 @@ async function clearDemoData(pool: Pool, userId: number): Promise<void> {
   await pool.query('DELETE FROM plans WHERE user_id = ?', [userId]);
 }
 
-async function seedDemoAiSettings(pool: Pool, userId: number): Promise<void> {
+export async function seedDemoAiSettings(pool: Pick<Pool, 'query'>, userId: number): Promise<void> {
   // seed 跑在 packages/db（不引用 apps/api 的 env 配置），直接读 process.env
   const apiKey = (process.env.AI_USER_DEFAULT_API_KEY ?? '').trim();
-  if (!apiKey) {
+  if (!apiKey || apiKey === 'your-api-key') {
     return;
   }
 
-  const providerRaw = (process.env.AI_USER_DEFAULT_PROVIDER ?? '').trim();
-  const provider = providerRaw === 'anthropic' ? 'anthropic' : 'openai';
-  const baseUrl =
-    (process.env.AI_USER_DEFAULT_BASE_URL ?? '').trim()
-    || (process.env.AI_REVIEW_BASE_URL ?? '').trim()
-    || 'https://dashscope.aliyuncs.com/compatible-mode/v1';
-  const model =
-    (process.env.AI_USER_DEFAULT_MODEL ?? '').trim()
-    || (process.env.AI_REVIEW_MODEL ?? '').trim()
-    || 'qwen3.7-plus';
-  const intakeModel = (process.env.AI_USER_DEFAULT_INTAKE_MODEL ?? '').trim();
-  const timeoutMs = Number(process.env.AI_REVIEW_TIMEOUT_MS) || 30000;
-
-  const settings = {
-    provider,
-    baseUrl,
-    model,
-    intakeModel,
-    apiKey,
-    timeoutMs,
-    anthropicVersion: provider === 'anthropic' ? (process.env.AI_ANTHROPIC_VERSION || '2023-06-01') : undefined,
-  };
-
+  // Re-seeding must not overwrite a personal configuration.
   await pool.query(
-    `INSERT INTO user_settings (user_id, key_name, value) VALUES (?, ?, ?)
-     ON DUPLICATE KEY UPDATE value = VALUES(value)`,
-    [userId, USER_SETTING_KEYS.aiSettings, JSON.stringify(settings)],
+    'INSERT IGNORE INTO user_settings (user_id, key_name, value) VALUES (?, ?, ?)',
+    [userId, USER_SETTING_KEYS.aiSettings, JSON.stringify({ useServerDefault: true })],
   );
 }
 

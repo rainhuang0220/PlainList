@@ -37,6 +37,7 @@ interface PlanRow {
   time: string;
   sort_order: number;
   scheduled_date?: string | Date | null;
+  stopped_from?: string | Date | null;
   visible_from?: string | Date | null;
 }
 
@@ -51,7 +52,7 @@ interface CachedWeeklySummary {
 }
 
 const PLAN_SELECT = `
-  SELECT p.id, p.type, p.name, p.description, p.duration_minutes, p.time, p.sort_order, p.scheduled_date,
+  SELECT p.id, p.type, p.name, p.description, p.duration_minutes, p.time, p.sort_order, p.scheduled_date, p.stopped_from,
          DATE_FORMAT(LEAST(DATE(p.created_at), COALESCE(MIN(c.check_date), DATE(p.created_at))), '%Y-%m-%d') AS visible_from
   FROM plans p
   LEFT JOIN checks c ON c.plan_id = p.id
@@ -78,13 +79,14 @@ function mapPlan(row: PlanRow): PlanRecord {
     time: row.time,
     sortOrder: row.sort_order,
     scheduledDate: row.type === 'todo' ? toLocalDateKey(row.scheduled_date) : null,
+    stoppedFrom: toLocalDateKey(row.stopped_from),
     visibleFrom: toLocalDateKey(row.visible_from),
   };
 }
 
 async function loadPlansReadOnly(userId: number): Promise<PlanRecord[]> {
   const [rows] = await pool.query(
-    `${PLAN_SELECT} WHERE p.user_id = ? GROUP BY p.id ORDER BY p.time, p.sort_order`,
+    `${PLAN_SELECT} WHERE p.user_id = ? AND p.deleted_at IS NULL GROUP BY p.id ORDER BY p.time, p.sort_order`,
     [userId],
   );
   if (!Array.isArray(rows)) {

@@ -35,10 +35,10 @@ User-facing settings: `GET/PUT/DELETE /api/ai-intake/settings`.
 | Type | Mechanism |
 |------|-----------|
 | Theme | `PLUGIN_CATALOG` → CSS variables |
-| Widget | Cached git clone + `start.sh` + iframe |
+| Widget | Per-account subscription and iframe, independently managed runtime |
 | Language | Built into `LOCALE_TRANSLATIONS` (plugin path reserved) |
 
-See [plugins.md](./plugins.md) for widget lifecycle and ecosystem roadmap.
+See [plugins.md](./plugins.md) for widget ownership and runtime setup.
 
 ## Day Review Visualizations
 

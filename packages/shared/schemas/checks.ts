@@ -1,13 +1,14 @@
 import { z } from 'zod';
+import { dateKeySchema } from './plans';
 
 export const checksQuerySchema = z.object({
-  from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-  to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-});
+  from: dateKeySchema.optional(),
+  to: dateKeySchema.optional(),
+}).refine(({ from, to }) => !from || !to || from <= to, 'Invalid check range');
 
 export const checkUpsertSchema = z.object({
   planId: z.coerce.number().int().positive(),
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  date: dateKeySchema,
   done: z.boolean(),
   actualMinutes: z.number().int().positive().max(24 * 60).nullable().optional(),
 });

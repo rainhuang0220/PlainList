@@ -1,0 +1,410 @@
+--- a/src/main.js
++++ b/src/main.js
+@@ -1,11 +1,22 @@
+ import { createApp } from 'vue'
+-import ElementPlus from 'element-plus'
+-import 'element-plus/dist/index.css'
++import 'element-plus/es/components/base/style/css'
++import 'element-plus/es/components/button/style/css'
++import 'element-plus/es/components/card/style/css'
++import 'element-plus/es/components/dialog/style/css'
++import 'element-plus/es/components/divider/style/css'
++import 'element-plus/es/components/form/style/css'
++import 'element-plus/es/components/input/style/css'
++import 'element-plus/es/components/input-number/style/css'
++import 'element-plus/es/components/message/style/css'
++import 'element-plus/es/components/radio-group/style/css'
++import 'element-plus/es/components/select/style/css'
++import 'element-plus/es/components/table/style/css'
++import 'element-plus/es/components/tabs/style/css'
++import 'element-plus/es/components/tag/style/css'
+ import App from './App.vue'
+ import './style.css'
+ import i18n from './i18n'
+
+ const app = createApp(App)
+-app.use(ElementPlus)
+ app.use(i18n)
+ app.mount('#app')
+--- a/src/components/Dashboard.vue
++++ b/src/components/Dashboard.vue
+@@ -1,11 +1,20 @@
+ <script setup>
+-import { ref, onMounted, onUnmounted, watch, nextTick } from 'vue'
++import { ref, onMounted, onUnmounted, watch } from 'vue'
+ import axios from 'axios'
+-import * as echarts from 'echarts'
+-import { ElMessage, ElMessageBox } from 'element-plus'
++import { init, use } from 'echarts/core'
++import { PieChart } from 'echarts/charts'
++import { TitleComponent, TooltipComponent } from 'echarts/components'
++import { CanvasRenderer } from 'echarts/renderers'
++import {
++  ElButton, ElCard, ElDialog, ElDivider, ElForm, ElFormItem, ElInput, ElInputNumber,
++  ElMessage, ElOption, ElRadioButton, ElRadioGroup, ElSelect, ElTabPane,
++  ElTable, ElTableColumn, ElTabs, ElTag,
++} from 'element-plus'
+ import { Setting, DataAnalysis } from '@element-plus/icons-vue'
+ import { useI18n } from 'vue-i18n'
+-import html2canvas from 'html2canvas'
++import { useDashboard } from '../dashboard'
++
++use([PieChart, TitleComponent, TooltipComponent, CanvasRenderer])
+
+ const { t, locale } = useI18n()
+
+@@ -14,17 +23,17 @@
+ // /widget/fishtime/api/* instead of /api/* (which would hit the host
+ // app's API). In standalone dev mode BASE_URL is "/" so it's a no-op.
+ axios.defaults.baseURL = import.meta.env.BASE_URL
+-
+-const currentApp = ref([t('noActivity'), null, null])
+-const configured = ref(false)
+-const usageData = ref([])
++axios.defaults.timeout = 10000
++
++const { currentApp, configured, usageData, canReport, icons, local, refresh } =
++  useDashboard(t, updateChart)
++const logo = import.meta.env.BASE_URL + 'favicon.ico'
+ const chartRef = ref(null)
+ const whitelistDialogVisible = ref(false)
+ const reportDialogVisible = ref(false)
+ const whitelist = ref([])
+ const newWhitelistItem = ref('')
+ const processList = ref([])
+-const icons = ref({})
+ const appLimits = ref({})
+ const aiConfig = ref({ api_key: '', base_url: '', model: '' })
+ const aiCritique = ref('')
+@@ -33,59 +42,10 @@
+ const reportRef = ref(null)
+
+ let chartInstance = null
+-let timer = null
+
+ const toggleLanguage = () => {
+   locale.value = locale.value === 'en' ? 'zh' : 'en'
+   updateChart() // Refresh chart title
+-}
+-
+-const fetchStatus = async () => {
+-  try {
+-    const res = await axios.get('/api/status')
+-    const app = res.data.current_app
+-    configured.value = res.data.configured === true
+-    currentApp.value = Array.isArray(app) && app.length >= 3
+-      ? app
+-      : [app || t('noActivity'), null, null]
+-  } catch (e) {
+-    console.error(e)
+-    currentApp.value = [t('offline'), null, null]
+-  }
+-}
+-
+-const fetchIcons = async () => {
+-  const promises = usageData.value.map(async (item) => {
+-    if (!icons.value[item.name]) {
+-      try {
+-        const res = await axios.get(`/api/icon/${encodeURIComponent(item.name)}`)
+-        if (res.data.image) {
+-          icons.value[item.name] = 'image://' + res.data.image
+-        } else {
+-          icons.value[item.name] = 'none'
+-        }
+-      } catch (e) {
+-        console.error(e)
+-        icons.value[item.name] = 'none'
+-      }
+-    }
+-  })
+-  await Promise.all(promises)
+-}
+-
+-const fetchData = async () => {
+-  try {
+-    const res = await axios.get('/api/today')
+-    // Guard against non-JSON responses (e.g. a proxy accidentally returning
+-    // the SPA index.html): never let a string into a chart/data pipeline.
+-    if (Array.isArray(res.data)) {
+-      usageData.value = res.data
+-      await fetchIcons()
+-      updateChart()
+-    }
+-  } catch (e) {
+-    console.error(e)
+-  }
+ }
+
+ const fetchWhitelist = async () => {
+@@ -109,6 +69,7 @@
+ }
+
+ const fetchAiConfig = async () => {
++  if (import.meta.env.BASE_URL !== '/widget/fishtime/' || !canReport.value) return
+   try {
+     const res = await axios.get('/api/ai-config')
+     if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
+@@ -138,6 +99,7 @@
+ }
+
+ const saveAiConfig = async () => {
++  if (import.meta.env.BASE_URL !== '/widget/fishtime/' || !canReport.value) return
+   try {
+     await axios.post('/api/ai-config', aiConfig.value)
+     ElMessage.success(t('success'))
+@@ -147,13 +109,14 @@
+ }
+
+ const generateReport = async () => {
++  if (import.meta.env.BASE_URL !== '/widget/fishtime/' || !canReport.value) return
+   reportLoading.value = true
+   aiCritique.value = ''
+   try {
+     const res = await axios.post('/api/report/ai', {
+       period: reportPeriod.value,
+-      language: locale.value
+-    })
++      language: locale.value
++    }, { timeout: 90000 })
+     if (res.data.error) {
+       ElMessage.error(res.data.error)
+       aiCritique.value = "Error: " + res.data.error
+@@ -169,8 +132,9 @@
+ }
+
+ const downloadReportImage = async () => {
+-  if (!reportRef.value) return
+-  try {
++  if (import.meta.env.BASE_URL !== '/widget/fishtime/' || !canReport.value || !reportRef.value) return
++  try {
++    const { default: html2canvas } = await import('html2canvas')
+     const canvas = await html2canvas(reportRef.value, {
+       backgroundColor: '#ffffff',
+       scale: 2
+@@ -192,7 +156,7 @@
+     whitelist.value = res.data
+     newWhitelistItem.value = ''
+     ElMessage.success(t('add') + ' ' + t('success'))
+-    fetchData() // Refresh data to hide whitelisted items
++    refresh()
+   } catch (e) {
+     ElMessage.error(t('fail'))
+   }
+@@ -203,17 +167,17 @@
+     const res = await axios.delete('/api/whitelist', { data: { item } })
+     whitelist.value = res.data
+     ElMessage.success(t('remove') + ' ' + t('success'))
++    refresh()
+   } catch (e) {
+     ElMessage.error(t('fail'))
+   }
+ }
+
+-const updateChart = () => {
++function updateChart() {
+   if (!chartInstance) return
+
+   const data = usageData.value.map(item => {
+-    const icon = icons.value[item.name]
+-    const hasIcon = icon && icon !== 'none'
++    const icon = icons.get(item.name)
+     return {
+       value: item.duration,
+       name: item.name,
+@@ -224,7 +188,7 @@
+       emphasis: {
+         label: {
+           show: true,
+-          formatter: hasIcon ? '{icon|}\n{name|{b}}' : '{name|{b}}',
++          formatter: icon ? '{icon|}\n{name|{b}}' : '{name|{b}}',
+           rich: {
+             icon: {
+               backgroundColor: {
+@@ -295,6 +259,14 @@
+   return `${h}h ${m}m ${s}s`
+ }
+
++watch(canReport, enabled => {
++  if (!enabled) {
++    aiConfig.value = { api_key: '', base_url: '', model: '' }
++    reportDialogVisible.value = false
++    aiCritique.value = ''
++  } else if (whitelistDialogVisible.value) fetchAiConfig()
++})
++
+ watch(whitelistDialogVisible, (newVal) => {
+   if (newVal) {
+     fetchProcesses()
+@@ -303,29 +275,18 @@
+   }
+ })
+
++const resize = () => chartInstance?.resize()
+ onMounted(() => {
+-  chartInstance = echarts.init(chartRef.value)
+-
+-  fetchStatus()
+-  fetchData()
++  chartInstance = init(chartRef.value)
+   fetchWhitelist()
+-
+-  // Poll at 5s (was 1s): the /api/status endpoint proxies live to the
+-  // WakaTime statusbar API, and 1s polling trips WakaTime's rate limit
+-  // (429) within a minute.
+-  timer = setInterval(() => {
+-    fetchStatus()
+-    fetchData()
+-  }, 5000)
+-
+-  window.addEventListener('resize', () => {
+-    chartInstance && chartInstance.resize()
+-  })
++  fetchLimits()
++  window.addEventListener('resize', resize)
+ })
+
+ onUnmounted(() => {
+-  if (timer) clearInterval(timer)
+-  if (chartInstance) chartInstance.dispose()
++  window.removeEventListener('resize', resize)
++  chartInstance?.dispose()
++  chartInstance = null
+ })
+ </script>
+
+@@ -334,7 +295,7 @@
+     <el-card class="header-card">
+       <div class="header-content">
+         <div class="title-section">
+-          <img src="/favicon.ico" alt="Logo" class="logo" />
++          <img :src="logo" alt="Logo" class="logo" />
+           <h1>FishTime</h1>
+         </div>
+         <div class="status-section">
+@@ -348,8 +309,8 @@
+         </div>
+         <div class="actions">
+           <el-button @click="toggleLanguage">{{ locale === 'en' ? '中文' : 'English' }}</el-button>
+-          <el-button :icon="DataAnalysis" circle @click="reportDialogVisible = true" />
+-          <el-button :icon="Setting" circle @click="whitelistDialogVisible = true" />
++          <el-button v-if="canReport" :aria-label="t('aiReport')" :icon="DataAnalysis" circle @click="reportDialogVisible = true" />
++          <el-button :aria-label="t('settings')" :icon="Setting" circle @click="whitelistDialogVisible = true" />
+         </div>
+       </div>
+     </el-card>
+@@ -367,18 +328,21 @@
+         </template>
+         <el-table :data="usageData" style="width: 100%" height="400">
+           <el-table-column prop="name" :label="t('currentApp')" />
+-          <el-table-column :label="t('todayUsage')" width="180">
++          <el-table-column :label="t('todayUsage')" min-width="130">
+             <template #default="scope">
+               {{ formatDuration(scope.row.duration) }}
++              <el-tag v-if="local && appLimits[scope.row.name] > 0 && scope.row.duration >= appLimits[scope.row.name] * 60"
++                      type="warning">{{ t('reached') }}</el-tag>
+             </template>
+           </el-table-column>
+         </el-table>
+       </el-card>
+     </div>
+
+-    <el-dialog v-model="whitelistDialogVisible" :title="t('settings')" width="600px">
++    <el-dialog v-model="whitelistDialogVisible" :title="t('settings')" width="min(600px, 96vw)">
+       <el-tabs>
+         <el-tab-pane :label="t('whitelist')">
++          <p>{{ t(local ? 'localWhitelist' : 'serverWhitelist') }}</p>
+           <div class="whitelist-input">
+             <el-select
+               v-model="newWhitelistItem"
+@@ -412,6 +376,7 @@
+         </el-tab-pane>
+
+         <el-tab-pane :label="t('limits')">
++          <p>{{ t(local ? 'localLimits' : 'serverLimits') }}</p>
+           <div class="limits-container">
+             <div v-for="item in processList" :key="item" class="limit-item">
+               <span>{{ item }}</span>
+@@ -419,7 +384,7 @@
+                 v-model="appLimits[item]"
+                 :min="0"
+                 :step="10"
+-                :placeholder="t('setLimit')"
++                :aria-label="item" :placeholder="t(local ? 'setLimit' : 'seconds')"
+                 style="width: 150px"
+                 @change="saveLimits"
+               />
+@@ -427,7 +392,8 @@
+           </div>
+         </el-tab-pane>
+
+-        <el-tab-pane :label="t('aiConfig')">
++        <el-tab-pane v-if="canReport" :label="t('aiConfig')">
++          <p>{{ t('serverReport') }}</p>
+           <el-form label-width="100px">
+             <el-form-item :label="t('apiKey')">
+               <el-input v-model="aiConfig.api_key" type="password" show-password />
+@@ -446,7 +412,8 @@
+       </el-tabs>
+     </el-dialog>
+
+-    <el-dialog v-model="reportDialogVisible" :title="t('aiReport')" width="800px">
++    <el-dialog v-if="canReport" v-model="reportDialogVisible" :title="t('aiReport')" width="min(800px, 96vw)">
++      <p>{{ t('serverReport') }}</p>
+       <div class="report-controls">
+         <el-radio-group v-model="reportPeriod">
+           <el-radio-button label="today">{{ t('today') }}</el-radio-button>
+@@ -551,9 +518,23 @@
+ }
+
+ @media (max-width: 768px) {
+-  .content {
+-    grid-template-columns: 1fr;
+-  }
++  .container { padding: 12px; overflow-wrap: anywhere; }
++  .content { grid-template-columns: minmax(0, 1fr); gap: 14px; }
++  .content .chart-card, .content .list-card { min-height: 0; }
++  .content .chart { height: 270px; }
++  .header-card { margin-bottom: 14px; }
++  .status-section, .report-controls { flex-wrap: wrap; gap: 6px; }
++  .status-section { max-width: 100%; box-sizing: border-box; }
++  .status-section :deep(.el-tag) { max-width: 100%; }
++  .whitelist-input { display: flex; align-items: center; }
++  .limit-item { gap: 8px; }
++  .limit-item :deep(.el-input-number) { flex-shrink: 0; }
++  .container :deep(.el-button), .container :deep(.el-tabs__item) { min-height: 44px; min-width: 44px; }
++  .container :deep(.el-dialog) { margin: 8px auto; }
++  .container :deep(.el-input__inner) { font-size: 16px; }
++  .container :deep(.el-select__wrapper) { min-height: 44px; }
++  .container :deep(.el-overlay-dialog) { overscroll-behavior: contain; }
++  .container .report-preview { padding: 10px; }
+
+   .header-content {
+     flex-direction: column;
+--- a/src/locales/zh.js
++++ b/src/locales/zh.js
+@@ -1,4 +1,11 @@
+ export default {
++  reached: '已达限额',
++  seconds: '秒',
++  localWhitelist: '仅本机当前账号生效。新增后停止统计该应用，已记录时长保留。',
++  serverWhitelist: '服务端所有用户共用。排除应用会停止采样并隐藏它的使用记录。',
++  localLimits: '仅本机当前账号生效。按分钟设置每日限额，达到时只在面板标记。填 0 关闭标记。',
++  serverLimits: '服务端所有用户共用。每日限额单位为秒，提醒由运行服务的设备发出。',
++  serverReport: 'AI 配置保存在服务端。生成报告时，服务端会将用量数据发送给配置的模型服务。',
+   dashboard: '仪表盘',
+   currentApp: '当前应用',
+   noActivity: '无活动',
+--- a/src/locales/en.js
++++ b/src/locales/en.js
+@@ -1,4 +1,11 @@
+ export default {
++  reached: 'Limit reached',
++  seconds: 'Seconds',
++  localWhitelist: 'This account on this device only. Stop counting new activity and keep previous usage.',
++  serverWhitelist: 'Shared by everyone on this server. Excluded apps stop recording and their existing usage is hidden.',
++  localLimits: 'This account on this device only. Set daily limits in minutes. A dashboard badge appears when reached. Enter 0 to disable the badge.',
++  serverLimits: 'Shared server limits in seconds per day. The server device handles notifications.',
++  serverReport: 'AI settings are saved on the server. Generating a report sends usage data to the configured model provider.',
+   dashboard: 'Dashboard',
+   currentApp: 'Current App',
+   noActivity: 'No Activity',

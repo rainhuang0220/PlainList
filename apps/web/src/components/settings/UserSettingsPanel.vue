@@ -1,11 +1,10 @@
 <template>
-  <div class="us-overlay" @click.self="emit('close')">
+  <div class="us-overlay" @click.self="requestClose()">
     <div
       class="us-modal"
-      role="dialog"
+      role="dialog" aria-modal="true"
       aria-label="用户设置"
     >
-      <!-- 左侧导航栏：永远在左侧，不再受任何响应式断点影响 -->
       <aside class="us-side">
         <div class="us-side-head">
           <div class="us-kicker">设置</div>
@@ -24,7 +23,7 @@
           </button>
         </div>
         <div class="us-side-foot">
-          <button type="button" class="us-close-btn" @click="emit('close')">关闭</button>
+          <button type="button" class="us-close-btn" @click="requestClose()">关闭</button>
         </div>
       </aside>
 
@@ -32,7 +31,7 @@
       <section class="us-main">
         <header class="us-main-head">
           <h2 class="us-main-title">{{ activeTitle }}</h2>
-          <button type="button" class="us-main-x" aria-label="关闭" @click="emit('close')">
+          <button type="button" class="us-main-x" aria-label="关闭" @click="requestClose()">
             <span aria-hidden="true">×</span>
           </button>
         </header>
@@ -40,7 +39,7 @@
           class="us-main-body"
           :class="{ 'us-main-body--journal': activeSection === 'ai-journal' }"
         >
-          <AiSettingsForm v-if="activeSection === 'ai'" :key="formKey" />
+          <AiSettingsForm ref="aiForm" v-if="activeSection === 'ai'" :key="formKey" />
           <UserProfileSettings v-else-if="activeSection === 'profile'" :key="formKey" />
           <ThemeSettingsPanel v-else-if="activeSection === 'theme'" :key="formKey" />
           <ChatgptLocalSyncPanel v-else-if="activeSection === 'chatgpt-local-sync'" @open-ai-journal="switchSection('ai-journal')" />
@@ -58,6 +57,16 @@
                 </span>
               </div>
             </div>
+            <div v-if="reminders.owner" class="us-account-row">
+              <span>本机待办提醒（仅未完成的定时任务，退出时取消）</span>
+              <button type="button" :disabled="reminders.busy" @click="reminders.toggle">
+                {{ reminders.enabled ? '关闭提醒' : '开启提醒' }}
+              </button>
+            </div>
+            <p v-if="reminders.enabled && isAndroid()" class="us-account-hint">
+              安卓由系统安排通知，提醒可能稍晚送达。
+            </p>
+            <p v-if="reminders.message" role="status">{{ reminders.message }}</p>
             <p class="us-account-hint">
               {{ t('settings.account_hint', '更多账户选项（密码修改、语言偏好等）待后续版本。') }}
             </p>
@@ -69,13 +78,18 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { useDialogLayer } from '@/shared/ui/useDialogLayer';
+import { computed, ref } from 'vue';
+import { isAndroid } from '@/shared/platform';
+import { useReminders } from '@/shared/notifications/useReminders';
 import { useI18nStore } from '@/shared/i18n/useI18nStore';
 import AiSettingsForm from '@/components/settings/AiSettingsForm.vue';
 import ThemeSettingsPanel from '@/components/settings/ThemeSettingsPanel.vue';
 import UserProfileSettings from '@/components/settings/UserProfileSettings.vue';
 import ChatgptLocalSyncPanel from '@/components/settings/ChatgptLocalSyncPanel.vue';
 import AiJournalHistoryPanel from '@/components/settings/AiJournalHistoryPanel.vue';
+
+const reminders = useReminders();
 
 type SettingsSection = 'account' | 'ai' | 'profile' | 'theme' | 'chatgpt-local-sync' | 'ai-journal';
 
@@ -122,17 +136,20 @@ const activeTitle = computed(() => {
 
 // 切 tab 时子组件重新挂载，避免表单 / 画像状态残留
 function switchSection(id: SettingsSection) {
+  if (activeSection.value === id || !canLeave()) return;
   activeSection.value = id;
   formKey.value += 1;
 }
 
-onMounted(() => {
-  document.body.style.overflow = 'hidden';
-});
-
-onUnmounted(() => {
-  document.body.style.overflow = '';
-});
+const aiForm = ref<InstanceType<typeof AiSettingsForm>>();
+function canLeave() {
+  if (aiForm.value?.saving) return false;
+  return !aiForm.value?.dirty || window.confirm(t('settings.discard', '大模型设置尚未保存。确定放弃更改？'));
+}
+function requestClose() {
+  if (canLeave()) emit('close');
+}
+useDialogLayer(() => true, '.us-modal', requestClose);
 </script>
 
 <style scoped>
@@ -417,8 +434,8 @@ onUnmounted(() => {
     border-radius: 0;
     background: transparent;
     text-align: center;
-    font-size: 11px;
-    letter-spacing: 0.08em;
+    font-size: 12px;
+    letter-spacing: 0.01em;
     text-transform: uppercase;
     color: var(--muted);
     white-space: nowrap;
@@ -468,5 +485,22 @@ onUnmounted(() => {
     align-items: flex-start;
     gap: 6px;
   }
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .us-overlay { bottom: var(--pl-keyboard-inset); padding-inline: var(--safe-left) var(--safe-right); }
+  .us-modal { max-height: calc(var(--pl-vh) - var(--pl-keyboard-inset)); }
+  .us-nav-item, .us-main-x, .us-account-row button { min-height: 44px; }
+  .us-main-x { min-width: 44px; }
+  .us-account-row button {
+    background: var(--surface); color: var(--dark); border: 1px solid var(--faint);
+    border-radius: 8px; font-size: 14px; padding: 0 16px;
+  }
+  .us-main-body { overscroll-behavior: contain; }
+  .us-main { padding: 0; }
+  .us-username { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+  .pl-editing .us-side-head { display: none; }
+  .pl-editing .us-side-body { display: flex; overflow-x: auto; }
+  .pl-editing .us-nav-item { width: auto; padding: 8px 12px; }
+  .pl-editing .us-main-head { padding-block: 0; }
 }
 </style>

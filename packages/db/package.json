@@ -4,9 +4,11 @@
   "private": true,
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "db:snapshot": "tsx schemaSnapshot.ts",
     "db:migrate": "tsx migrate.ts",
     "db:seed": "tsx seed.ts",
     "lint": "eslint . --ext .ts",
+    "test:mysql": "tsx --test integration/schema.integration.ts",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },

@@ -1,6 +1,6 @@
 <template>
   <div class="theme-settings">
-    <p class="theme-hint">{{ t('settings.theme_hint', '选择一套主题色，立即应用到界面。') }}</p>
+    <p class="theme-hint">点击预览主题，确认应用后保存。</p>
     <div v-if="loading" class="theme-loading">{{ t('settings.theme_loading', '加载主题…') }}</div>
     <div v-else class="theme-grid">
       <button
@@ -8,7 +8,8 @@
         :key="theme.id"
         type="button"
         class="theme-card"
-        :class="{ active: marketplace.activeThemeId === theme.id }"
+        :class="{ active: (marketplace.previewingThemeId ?? marketplace.activeThemeId) === theme.id }"
+        :disabled="saving"
         @click="onSelect(theme.id)"
       >
         <div class="theme-swatches">
@@ -22,13 +23,17 @@
         <div class="theme-name">{{ theme.name }}</div>
       </button>
     </div>
-    <p v-if="error" class="theme-error">{{ error }}</p>
+    <div v-if="marketplace.previewing" class="preview-actions">
+      <button type="button" :disabled="saving" @click="apply">应用主题</button>
+      <button type="button" :disabled="saving" @click="marketplace.revertTheme()">丢弃预览</button>
+    </div>
+    <p v-if="error" role="alert" class="theme-error">{{ error }}</p>
   </div>
 </template>
 
 <script setup lang="ts">
 import type { ThemeDefinition } from '@plainlist/shared';
-import { onMounted, ref } from 'vue';
+import { onMounted, onUnmounted, ref } from 'vue';
 import { useMarketplaceStore } from '@/features/plugins/model/useMarketplaceStore';
 import { useI18nStore } from '@/shared/i18n/useI18nStore';
 
@@ -43,21 +48,30 @@ function t(key: string, fallback: string) {
   return i18n.t(key, fallback);
 }
 
-async function onSelect(themeId: string) {
+const saving = ref(false);
+function onSelect(themeId: string) {
+  const theme = themes.value.find(entry => entry.id === themeId);
+  if (theme) marketplace.previewTheme(theme.id, theme.vars);
+}
+
+onUnmounted(() => marketplace.revertTheme());
+
+async function apply() {
+  const themeId = marketplace.previewingThemeId;
+  if (!themeId || saving.value) return;
+  saving.value = true;
   error.value = '';
   try {
     await marketplace.saveTheme(themeId);
   } catch (e) {
-    error.value = e instanceof Error ? e.message : 'save failed';
-  }
+    error.value = e instanceof Error ? e.message : '无法保存，请重试';
+  } finally { saving.value = false; }
 }
 
 onMounted(async () => {
   loading.value = true;
   try {
-    await marketplace.ensureThemePack();
     themes.value = await marketplace.listThemePackThemes();
-    await marketplace.loadActiveTheme();
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'load failed';
   } finally {
@@ -67,6 +81,8 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.preview-actions { display: flex; gap: 12px; margin-top: 12px; }
+.preview-actions button { min-height: 44px; border-radius: 6px; padding: 8px 12px; cursor: pointer; }
 .theme-hint { font-size: 13px; color: var(--muted, #5a5a60); margin: 0 0 16px; }
 .theme-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 12px; }
 .theme-card {

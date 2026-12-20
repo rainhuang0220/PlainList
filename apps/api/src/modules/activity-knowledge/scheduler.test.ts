@@ -24,3 +24,20 @@ describe('activity intelligence scheduler', () => {
     stop();
   });
 });
+
+it('limits user work and still drains other users when one fails', async () => {
+  const { processActivityUsers } = await import('./scheduler');
+  let active = 0;
+  let peak = 0;
+  const done: number[] = [];
+  const failed = await processActivityUsers([1, 2, 3, 4, 5], async user => {
+    peak = Math.max(peak, ++active);
+    await Promise.resolve();
+    active--;
+    if (user === 2) throw new Error('bad account');
+    done.push(user);
+  });
+  expect(peak).toBe(2);
+  expect(done.sort()).toEqual([1, 3, 4, 5]);
+  expect(failed).toBe(1);
+});

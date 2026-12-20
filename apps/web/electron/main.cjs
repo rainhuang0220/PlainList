@@ -13,105 +13,89 @@
 const { app, BrowserWindow, shell, Menu, dialog, ipcMain, net, powerMonitor } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
-const fsp = require('node:fs/promises');
-const { startFishTimeLocal, DEFAULT_PORT: FISHTIME_PORT } = require('./fishtime-local.cjs');
-const { archiveMeetsHistoricalStart, buildLocalDigest, DEFAULT_HISTORICAL_START_DATE, detectChangedArchives, scanArchiveDirectory } = require('./chatgpt-local-sync.cjs');
-const { createDesktopApiRequest } = require('./desktop-api.cjs');
+const { fileURLToPath } = require('node:url');
+const { createFishSession } = require('./fishtime-session.cjs');
+const { createWidgetPermissions } = require('./widget-permissions.cjs');
+const { startFishTimeLocal } = require('./fishtime-local.cjs');
+const { createChatgptSyncSession } = require('./chatgpt-sync-session.cjs');
+const { createDesktopApiSession, PRODUCTION_API_ORIGIN } = require('./desktop-api.cjs');
 const { createChatgptSyncSignalCoordinator } = require('./chatgpt-sync-scheduler.cjs');
 
 const isDev = !app.isPackaged;
 const APP_NAME = 'PlainList';
 
 let mainWindow = null;
-/** @type {{ baseUrl: string, stop: () => Promise<void> } | null} */
-let fishTimeLocal = null;
-let chatgptSyncWatcher = null;
-let chatgptSyncSignals = null;
-
-const requestProductionApi = createDesktopApiRequest(net.fetch);
-
-ipcMain.handle('desktop-api:request', async (event, payload) => {
-  const isMainRenderer = mainWindow && event.sender.id === mainWindow.webContents.id;
-  const isLocalRenderer = event.senderFrame?.url.startsWith('file://');
-  if (!isMainRenderer || !isLocalRenderer) {
-    throw new Error('Unauthorized desktop API request');
-  }
-  return requestProductionApi(payload);
-});
-
-function chatgptSyncStatePath() { return path.join(app.getPath('userData'), 'chatgpt-local-sync-state.json'); }
-async function readChatgptSyncState() {
-  try { return JSON.parse(await fsp.readFile(chatgptSyncStatePath(), 'utf8')); } catch { return { rootPath: null, users: {}, paused: false }; }
-}
-async function writeChatgptSyncState(state) {
-  await fsp.mkdir(path.dirname(chatgptSyncStatePath()), { recursive: true });
-  await fsp.writeFile(chatgptSyncStatePath(), `${JSON.stringify(state)}\n`, 'utf8');
-}
-function safeScope(value) { return String(value || '').trim().slice(0, 128); }
-function notifyChatgptSyncChanged(reason = 'archive-change') { mainWindow?.webContents.send('chatgpt-local-sync:requested', reason); }
-async function startChatgptSyncWatcher(rootPath) {
-  if (chatgptSyncWatcher) { chatgptSyncWatcher.close(); chatgptSyncWatcher = null; }
+function watchLibrary(rootPath, ticket) {
+  const signals = createChatgptSyncSignalCoordinator({
+    notify: (reason) => mainWindow?.webContents.send('chatgpt-local-sync:requested', ticket, reason),
+    now: () => new Date(),
+    debounceMilliseconds: 30_000,
+    setTimer: setTimeout,
+    clearTimer: clearTimeout,
+  });
+  let watcher;
   try {
-    chatgptSyncWatcher = fs.watch(path.join(rootPath, 'JSON'), { recursive: true }, () => chatgptSyncSignals?.markDirty());
-    chatgptSyncWatcher.on('error', () => chatgptSyncSignals?.markDirty());
-  } catch { chatgptSyncSignals?.markDirty(); }
+    watcher = fs.watch(path.join(rootPath, 'JSON'), { recursive: true }, signals.markDirty);
+    watcher.on('error', signals.markDirty);
+  } catch {
+    signals.markDirty();
+  }
+  return {
+    stop() { signals.stop(); watcher?.close(); },
+    wake() { signals.request('wake'); },
+  };
 }
 
-ipcMain.handle('chatgpt-local-sync:choose-directory', async (_event, userScope) => {
-  const result = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory', 'createDirectory'], title: '选择 chatgpt-local-sync 资料库' });
-  if (result.canceled || !result.filePaths[0]) return { status: 'disabled' };
-  const rootPath = result.filePaths[0];
-  const state = await readChatgptSyncState();
-  state.rootPath = rootPath; state.paused = false; state.users ??= {}; state.users[safeScope(userScope)] ??= {};
-  state.historicalStartDate = state.historicalStartDate || DEFAULT_HISTORICAL_START_DATE;
-  await writeChatgptSyncState(state); await startChatgptSyncWatcher(rootPath);
-  return { status: 'enabled', rootName: path.basename(rootPath) };
+const sync = createChatgptSyncSession({
+  origin: PRODUCTION_API_ORIGIN,
+  stateFile: path.join(app.getPath('userData'), 'chatgpt-local-sync-state.json'),
+  watch: watchLibrary,
+  choose: async () => {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openDirectory', 'createDirectory'],
+      title: '为当前账号连接 ChatGPT 资料库',
+      buttonLabel: '授权同步',
+    });
+    return result.canceled ? null : result.filePaths[0];
+  },
 });
-ipcMain.handle('chatgpt-local-sync:status', async () => {
-  const state = await readChatgptSyncState();
-  return { status: state.rootPath ? (state.paused ? 'paused' : 'enabled') : 'disabled', rootName: state.rootPath ? path.basename(state.rootPath) : null, lastSyncAt: state.lastSyncAt ?? null, lastResult: state.lastResult ?? null };
+const widgetPermissions = createWidgetPermissions();
+const fish = createFishSession({
+  root: path.join(app.getPath('userData'), 'fishtime-v2', 'plainlist.space'),
+  start: ({ userDataPath }) => startFishTimeLocal({
+    userDataPath, staticDir: path.join(__dirname, 'fishtime-web'),
+  }),
 });
-ipcMain.handle('chatgpt-local-sync:scan', async (_event, userScope, bootstrapWindow = 'all') => {
-  const state = await readChatgptSyncState();
-  if (!state.rootPath || state.paused) return { status: state.paused ? 'paused' : 'disabled', checked: 0, changed: 0, skipped: 0, digests: [] };
-  const scan = await scanArchiveDirectory(state.rootPath);
-  const scope = safeScope(userScope); const previous = state.users?.[scope] || {}; state.bootstrapScopes ??= {};
-  const detected = detectChangedArchives(scan.archives, previous);
-  const days = bootstrapWindow === 'all' ? null : Math.max(0, Number(bootstrapWindow) || 7);
-  // “Today” is the local calendar day, rather than the instant the user clicked sync.
-  // The other windows intentionally remain rolling lookback windows.
-  const cutoff = days === null ? null : days === 0
-    ? new Date(new Date().setHours(0, 0, 0, 0)).getTime()
-    : Date.now() - days * 86_400_000;
-  const isBootstrap = !state.bootstrapScopes[scope];
-  if (!state.historicalStartDate) {
-    state.historicalStartDate = DEFAULT_HISTORICAL_START_DATE;
-    await writeChatgptSyncState(state);
-  }
-  const historicalStartDate = state.historicalStartDate;
-  const historicallyEligible = detected.changed.filter((archive) => archiveMeetsHistoricalStart(archive, historicalStartDate));
-  const eligible = isBootstrap && cutoff !== null ? historicallyEligible.filter((archive) => Date.parse(archive.updatedAt) >= cutoff) : historicallyEligible;
-  const bootstrapSkipped = detected.changed.filter((archive) => !eligible.includes(archive));
-  return { status: scan.issues.some((issue) => issue.retryable) ? 'unavailable' : 'enabled', checked: scan.archives.length, changed: eligible.length, skipped: detected.unchanged.length + bootstrapSkipped.length, bootstrap: isBootstrap, issues: scan.issues.map((issue) => issue.code), digests: eligible.map((archive) => ({ hash: archive.canonicalHash, digest: buildLocalDigest(archive) })), skippedArchives: bootstrapSkipped.map((archive) => ({ conversationId: archive.conversationId, hash: archive.canonicalHash, updatedAt: archive.updatedAt, skip: true })) };
+const desktopApi = createDesktopApiSession(net.fetch, identity => {
+  if (!identity) widgetPermissions.setFocusOrigin(null);
+  sync.authenticate(identity);
+  fish.authenticate(identity);
 });
-ipcMain.handle('chatgpt-local-sync:acknowledge', async (_event, userScope, completed, summary, options = {}) => {
-  const state = await readChatgptSyncState(); const scope = safeScope(userScope); state.users ??= {}; state.users[scope] ??= {}; state.bootstrapScopes ??= {};
-  for (const item of Array.isArray(completed) ? completed : []) {
-    const id = String(item?.conversationId || ''); const hash = String(item?.hash || ''); if (!id || !hash) continue;
-    state.users[scope][id] = { sourceType: 'chatgpt-local-sync', sourceExternalId: id, canonicalHash: hash, lastSeenUpdateTime: String(item?.updatedAt || ''), lastProcessedHash: hash, lastSuccessfulDigestAt: item?.skip ? null : new Date().toISOString(), processingStatus: item?.skip ? 'bootstrap_skipped' : 'up_to_date', safeErrorCode: null };
-  }
-  state.lastSyncAt = new Date().toISOString();
-  if (options.bootstrapComplete) state.bootstrapScopes[scope] = true;
-  state.lastResult = {
-    checked: Number(summary?.checked || 0), changed: Number(summary?.changed || 0), skipped: Number(summary?.skipped || 0),
-    activities: Number(summary?.activities || 0), processed: Number(summary?.processed || 0), journalDays: Number(summary?.journalDays || 0),
-    dateFrom: summary?.dateFrom ? String(summary.dateFrom) : null, dateTo: summary?.dateTo ? String(summary.dateTo) : null,
-    historicalBootstrap: Boolean(summary?.historicalBootstrap), bootstrapComplete: Boolean(options.bootstrapComplete),
-  };
-  await writeChatgptSyncState(state); return { ok: true };
-});
-ipcMain.handle('chatgpt-local-sync:set-paused', async (_event, paused) => { const state = await readChatgptSyncState(); state.paused = Boolean(paused); await writeChatgptSyncState(state); return { status: state.paused ? 'paused' : state.rootPath ? 'enabled' : 'disabled' }; });
-ipcMain.handle('chatgpt-local-sync:disable', async () => { const state = await readChatgptSyncState(); state.rootPath = null; state.paused = false; state.lastResult = null; state.lastSyncAt = null; if (chatgptSyncWatcher) { chatgptSyncWatcher.close(); chatgptSyncWatcher = null; } await writeChatgptSyncState(state); return { status: 'disabled' }; });
+
+function handle(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    const contents = mainWindow?.webContents;
+    const frame = event.senderFrame;
+    if (!contents || event.sender !== contents || frame !== contents.mainFrame ||
+        !frame?.url.startsWith('file://') || fileURLToPath(frame.url) !== resolveIndexHtml()) {
+      throw new Error('Unauthorized desktop request');
+    }
+    return handler(...args);
+  });
+}
+
+handle('focus-bay:origin', widgetPermissions.setFocusOrigin);
+handle('fishtime:control', fish.control);
+handle('desktop-api:request', desktopApi.request);
+handle('desktop-api:cancel', desktopApi.cancel);
+handle('chatgpt-local-sync:activate', sync.activate);
+handle('chatgpt-local-sync:stop', sync.stop);
+handle('chatgpt-local-sync:choose-directory', sync.chooseDirectory);
+handle('chatgpt-local-sync:status', sync.status);
+handle('chatgpt-local-sync:scan', sync.scan);
+handle('chatgpt-local-sync:acknowledge', sync.acknowledge);
+handle('chatgpt-local-sync:set-paused', sync.setPaused);
+handle('chatgpt-local-sync:disable', sync.disable);
 
 function resolveIndexHtml() {
   // 打包后 dist/ 在 Resources/app/dist/
@@ -166,37 +150,18 @@ function createMainWindow() {
     return;
   }
 
-  // 显式处理媒体权限：允许摄像头/麦克风（focus-bay 等 widget 需要）。
-  // 不设置 handler 时 Electron 的默认行为可能受 iframe/OOPIF 影响，
-  // 显式放行 media 权限确保 getUserMedia 不会静默挂起。
-  const { session } = require('electron');
   const ses = mainWindow.webContents.session;
-  ses.setPermissionRequestHandler((_wc, permission, callback, _details) => {
-    const ok =
-      permission === 'media' ||
-      permission === 'camera' ||
-      permission === 'microphone' ||
-      permission === 'display-capture' ||
-      permission === 'fullscreen' ||
-      permission === 'clipboard-sanitized-write';
-    callback(ok);
+  ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+    callback(wc === mainWindow?.webContents &&
+      widgetPermissions.allows(permission, details.requestingUrl, details));
   });
-  // Chromium also consults the check handler before showing prompts /
-  // enabling mediaDevices; always allow media-family permissions.
-  ses.setPermissionCheckHandler((_wc, permission) => {
-    return (
-      permission === 'media' ||
-      permission === 'camera' ||
-      permission === 'microphone' ||
-      permission === 'display-capture' ||
-      permission === 'fullscreen' ||
-      permission === 'clipboard-sanitized-write'
-    );
-  });
-  ses.setDevicePermissionHandler((_details) => true);
+  ses.setPermissionCheckHandler((wc, permission, origin, details) =>
+    wc === mainWindow?.webContents && widgetPermissions.allows(permission, origin, details));
+  ses.setDevicePermissionHandler(() => false);
 
+  mainWindow.webContents.on('did-navigate', desktopApi.reset);
+  mainWindow.webContents.on('render-process-gone', desktopApi.reset);
   mainWindow.loadFile(indexHtml);
-  mainWindow.webContents.once('did-finish-load', () => chatgptSyncSignals?.request('startup'));
 
   // 应用内页面（file://，如 guide.html）用新窗口打开；外部链接用系统浏览器
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -215,6 +180,7 @@ function createMainWindow() {
   });
 
   mainWindow.on('closed', () => {
+    desktopApi.reset();
     mainWindow = null;
   });
 
@@ -286,34 +252,7 @@ function buildMenu() {
 }
 
 app.whenReady().then(async () => {
-  chatgptSyncSignals = createChatgptSyncSignalCoordinator({
-    notify: notifyChatgptSyncChanged,
-    now: () => new Date(),
-    debounceMilliseconds: 30_000,
-    setTimer: (callback, milliseconds) => setTimeout(callback, milliseconds),
-    clearTimer: (timer) => clearTimeout(timer),
-  });
-  powerMonitor.on('resume', () => chatgptSyncSignals?.request('wake'));
-  // Local FishTime: track frontmost apps on this Mac and serve UI + API.
-  try {
-    const staticDir = path.join(__dirname, 'fishtime-web');
-    fishTimeLocal = await startFishTimeLocal({
-      userDataPath: app.getPath('userData'),
-      staticDir,
-      port: FISHTIME_PORT,
-    });
-  } catch (e) {
-    console.error('[fishtime-local] failed to start:', e);
-    fishTimeLocal = null;
-  }
-
-  // The selected directory is local app configuration. Reattach the watcher on
-  // launch so a previously enabled sync keeps reacting to local archive exports.
-  const chatgptSyncState = await readChatgptSyncState();
-  if (chatgptSyncState.rootPath && !chatgptSyncState.paused) {
-    await startChatgptSyncWatcher(chatgptSyncState.rootPath);
-  }
-
+  powerMonitor.on('resume', sync.wake);
   buildMenu();
   createMainWindow();
 
@@ -325,13 +264,15 @@ app.whenReady().then(async () => {
   });
 });
 
-app.on('before-quit', () => {
-  chatgptSyncSignals?.stop();
-  if (fishTimeLocal) {
-    // fire-and-forget flush/stop
-    fishTimeLocal.stop().catch(() => {});
-    fishTimeLocal = null;
-  }
+let flushed = false;
+app.on('before-quit', event => {
+  if (flushed) return;
+  event.preventDefault();
+  desktopApi.reset();
+  fish.idle().finally(() => {
+    flushed = true;
+    app.quit();
+  });
 });
 
 app.on('window-all-closed', () => {

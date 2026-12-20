@@ -1,9 +1,9 @@
 import { z } from 'zod';
-import { planTypeSchema, timeSchema } from './plans';
+import { dateKeySchema, planTypeSchema, timeSchema } from './plans';
 
 export const aiIntakeRequestSchema = z.object({
   text: z.string().trim().min(1).max(2000),
-  referenceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  referenceDate: dateKeySchema.optional(),
 });
 
 export const aiIntakePrioritySchema = z.enum(['high', 'normal', 'low']);
@@ -12,6 +12,7 @@ export const aiIntakeItemSchema = z.object({
   name: z.string().trim().min(1).max(200),
   type: planTypeSchema,
   time: timeSchema,
+  durationMinutes: z.number().int().positive().max(1440).nullable().optional(),
   priority: aiIntakePrioritySchema.optional(),
   order: z.number().int().min(0).max(99).optional(),
   why: z.string().trim().max(280).optional(),

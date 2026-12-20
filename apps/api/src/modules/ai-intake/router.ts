@@ -43,13 +43,13 @@ function respondError(error: unknown, res: any): void {
     return;
   }
 
-  if (error instanceof Error) {
-    console.error('[ai-intake] request failed:', error.message);
-  } else {
-    console.error('[ai-intake] request failed:', error);
+  const status = typeof error === 'object' && error && 'status' in error ? Number(error.status) : 500;
+  // Database errors may embed the SQL statement, including submitted BYOK credentials.
+  if (!Number.isInteger(status) || status < 400 || status > 599 || status === 500) {
+    console.error('[ai-intake] request failed', error instanceof Error ? error.name : 'unknown');
+    res.status(500).json({ error: '处理请求失败，请稍后重试。' });
+    return;
   }
-
-  const status = typeof error === 'object' && error && 'status' in error ? Number((error as { status: number }).status) : 500;
   res.status(status).json({ error: normalizeErrorMessage(error) });
 }
 

@@ -3,7 +3,7 @@
     <div ref="plateEl" class="galaxy-plate">
       <!-- Galaxy View -->
       <div v-show="!showTerrainViewer" class="galaxy-view-container">
-        <canvas ref="canvasEl" class="galaxy-canvas"></canvas>
+        <canvas ref="canvasEl" @webglcontextlost="emit('unavailable')" class="galaxy-canvas"></canvas>
 
         <div v-if="selectedPlanet" class="planet-info-panel" :class="{ visible: showInfo }">
           <div class="planet-info-header">
@@ -27,10 +27,21 @@
             </div>
           </div>
           <button class="planet-action-btn" type="button" @click="enterTerrainView">View Terrain →</button>
-          <button class="planet-info-close" type="button" @click="deselectPlanet">✕</button>
+          <button class="planet-info-close" type="button" aria-label="关闭月份详情" @click="deselectPlanet">✕</button>
         </div>
 
         <div class="galaxy-controls">
+          <select
+            class="control-btn galaxy-month"
+            aria-label="选择月份"
+            :value="selectedPlanet?.id ?? ''"
+            @change="chooseMonth"
+          >
+            <option value="">选择月份</option>
+            <option v-for="(month, index) in yearData" :key="month.month" :value="index">
+              {{ month.name }} · {{ month.completionRate }}%
+            </option>
+          </select>
           <button
             v-for="(mode, idx) in viewModes"
             :key="idx"
@@ -46,7 +57,7 @@
       </div>
 
       <!-- Terrain Viewer -->
-      <div v-show="showTerrainViewer" class="terrain-view-container">
+      <div v-show="showTerrainViewer" class="terrain-view-container" role="dialog" :aria-label="terrainPlanetData?.name">
         <PlanetTerrainViewer
           v-if="terrainPlanetData"
           :month-data="terrainPlanetData"
@@ -60,8 +71,10 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch, defineAsyncComponent, nextTick } from 'vue';
+import { onBeforeUnmount, onMounted, ref, shallowRef, watch, defineAsyncComponent, nextTick } from 'vue';
 import * as THREE from 'three';
+import { useDialogLayer } from '@/shared/ui/useDialogLayer';
+import { releaseGalaxyObjects } from './galaxyResources';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
@@ -105,6 +118,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   planetSelect: [planet: PlanetData];
   planetDeselect: [];
+  unavailable: [];
 }>();
 
 const rootEl = ref<HTMLElement | null>(null);
@@ -112,7 +126,7 @@ const plateEl = ref<HTMLElement | null>(null);
 const canvasEl = ref<HTMLCanvasElement | null>(null);
 const supported = ref(true);
 const fallbackText = ref('WebGL not supported');
-const selectedPlanet = ref<PlanetData | null>(null);
+const selectedPlanet = shallowRef<PlanetData | null>(null);
 const showInfo = ref(false);
 const currentView = ref<'orbit' | 'focus'>('orbit');
 const showTerrainViewer = ref(false);
@@ -128,14 +142,14 @@ let renderer: THREE.WebGLRenderer | null = null;
 let scene: THREE.Scene | null = null;
 let camera: THREE.PerspectiveCamera | null = null;
 let controls: OrbitControls | null = null;
-let pmrem: THREE.PMREMGenerator | null = null;
+let environment: THREE.WebGLRenderTarget | null = null;
 let rafId = 0;
 
 /* Planet system */
 const planets: PlanetData[] = [];
 let starField: THREE.Points | null = null;
 let centerGlow: THREE.Mesh | null = null;
-let orbitLines: THREE.Line[] = [];
+const orbitLines: THREE.Line[] = [];
 
 /* Interaction */
 const raycaster = new THREE.Raycaster();
@@ -146,7 +160,6 @@ const BASE_RADIUS = 4;
 const MIN_ORBIT = 18;
 const ORBIT_SPACING = 8;
 const G_CONSTANT = 0.0008;
-const TIME_SCALE = 0.0016;
 
 /* ==================== Noise Functions ==================== */
 function hash(x: number, y: number, z: number, seed: number): number {
@@ -210,7 +223,7 @@ function fbm3D(x: number, y: number, z: number, seed: number, octaves: number = 
 
 /* ==================== Planet Generation ==================== */
 function generatePlanetGeometry(planet: PlanetData): THREE.BufferGeometry {
-  const segments = 64;
+  const segments = window.matchMedia('(pointer: coarse)').matches ? 40 : 64;
   const geometry = new THREE.SphereGeometry(BASE_RADIUS, segments, segments);
 
   const positions = geometry.attributes.position.array as Float32Array;
@@ -227,7 +240,6 @@ function generatePlanetGeometry(planet: PlanetData): THREE.BufferGeometry {
     const nz = z / length;
 
     const theta = Math.atan2(z, x);
-    const phi = Math.acos(ny);
 
     const dayIndex = Math.floor(((theta + Math.PI) / (2 * Math.PI)) * planet.days.length) % planet.days.length;
     const dayData = planet.days[dayIndex];
@@ -353,12 +365,6 @@ interface PhysicsBody3D {
   radius: number;
 }
 
-let physicsBodies3D: PhysicsBody3D[] = [];
-
-function initPhysics(): void {
-  physicsBodies3D = [];
-}
-
 function createPhysicsBody3D(
   x: number,
   y: number,
@@ -377,20 +383,19 @@ function createPhysicsBody3D(
   body.velocity.x = -z / (Math.sqrt(x * x + z * z) || 1) * tangentSpeed;
   body.velocity.z = x / (Math.sqrt(x * x + z * z) || 1) * tangentSpeed;
 
-  physicsBodies3D.push(body);
   return body;
 }
 
 function updatePhysics(deltaTime: number): void {
-  planets.forEach((planet, index) => {
-    if (!planet.physicsBody3D || !physicsBodies3D[index]) return;
+  planets.forEach((planet) => {
+    if (!planet.physicsBody3D) return;
 
     let forceX = 0;
     let forceY = 0;
     let forceZ = 0;
 
-    planets.forEach((other, otherIndex) => {
-      if (other.id === planet.id || !other.physicsBody3D || !physicsBodies3D[otherIndex]) return;
+    planets.forEach((other) => {
+      if (other.id === planet.id || !other.physicsBody3D) return;
 
       const dx = other.physicsBody3D.position.x - planet.physicsBody3D.position.x;
       const dy = other.physicsBody3D.position.y - planet.physicsBody3D.position.y;
@@ -438,8 +443,9 @@ function initThree(): boolean {
 
   if (!renderer) return false;
 
-  renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
-  renderer.shadowMap.enabled = true;
+  const compact = window.matchMedia('(pointer: coarse)').matches;
+  renderer.setPixelRatio(Math.min(compact ? 1.5 : 2, window.devicePixelRatio || 1));
+  renderer.shadowMap.enabled = !compact;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.2;
@@ -447,8 +453,15 @@ function initThree(): boolean {
 
   scene = new THREE.Scene();
 
-  pmrem = new THREE.PMREMGenerator(renderer);
-  scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const room = new RoomEnvironment();
+  try {
+    environment = pmrem.fromScene(room, 0.04);
+    scene.environment = environment.texture;
+  } finally {
+    room.dispose();
+    pmrem.dispose();
+  }
 
   camera = new THREE.PerspectiveCamera(50, 16 / 9, 0.1, 2000);
   camera.position.set(0, 80, 120);
@@ -489,7 +502,6 @@ function initThree(): boolean {
   centerGlow.position.set(0, 0, 0);
   scene.add(centerGlow);
 
-  initPhysics();
 
   return true;
 }
@@ -497,13 +509,9 @@ function initThree(): boolean {
 function buildGalaxy(): void {
   if (!scene) return;
 
-  planets.length = 0;
-  orbitLines.forEach((line) => {
-    line.geometry.dispose();
-    (line.material as THREE.Material).dispose();
-    scene!.remove(line);
-  });
-  orbitLines = [];
+  const selectedId = selectedPlanet.value?.id;
+  selectedPlanet.value = null;
+  releaseGalaxyObjects(planets, orbitLines);
 
   const monthColors = [
     new THREE.Color('#ff6b6b'),
@@ -567,12 +575,17 @@ function buildGalaxy(): void {
 
     planets.push(planet);
   });
+  if (selectedId !== undefined && planets[selectedId]) {
+    selectPlanet(planets[selectedId]);
+    if (showTerrainViewer.value) enterTerrainView();
+  }
 }
 
 /* ==================== Animation Loop ==================== */
 let lastTime = 0;
 
 function animate(currentTime: number): void {
+  if (showTerrainViewer.value || !renderer) return;
   rafId = requestAnimationFrame(animate);
 
   const deltaTime = lastTime ? (currentTime - lastTime) / 1000 : 0.016;
@@ -625,7 +638,7 @@ function onMouseClick(event: MouseEvent): void {
   raycaster.setFromCamera(mouse, camera);
 
   const meshes = planets.map((p) => p.mesh).filter((m): m is THREE.Mesh => m !== null);
-  const intersects = raycaster.intersectObjects(meshes);
+  const intersects = raycaster.intersectObjects(meshes, false);
 
   if (intersects.length > 0) {
     const clickedMesh = intersects[0].object as THREE.Mesh;
@@ -636,16 +649,18 @@ function onMouseClick(event: MouseEvent): void {
   }
 }
 
+function chooseMonth(event: Event) {
+  const id = (event.target as HTMLSelectElement).value;
+  if (id === '') deselectPlanet();
+  else if (planets[Number(id)]) selectPlanet(planets[Number(id)]);
+}
+
 function selectPlanet(planet: PlanetData): void {
   selectedPlanet.value = planet;
   showInfo.value = true;
   emit('planetSelect', planet);
 
   if (currentView.value === 'focus' && controls && planet.mesh) {
-    const targetPosition = planet.mesh.position.clone();
-    targetPosition.y += 10;
-    targetPosition.z += planet.radius * 3;
-
     controls.target.copy(planet.mesh.position);
   }
 }
@@ -670,22 +685,22 @@ function enterTerrainView(): void {
     completionRate: selectedPlanet.value.completionRate,
   };
 
+  cancelAnimationFrame(rafId);
   showTerrainViewer.value = true;
 }
 
 function exitTerrainView(): void {
+  if (!showTerrainViewer.value) return;
   showTerrainViewer.value = false;
   terrainPlanetData.value = null;
-
-  nextTick(() => {
-    setTimeout(() => {
-      if (renderer && camera && plateEl.value) {
-        resize();
-        renderer.render(scene!, camera);
-      }
-    }, 50);
+  void nextTick(() => {
+    if (!renderer || showTerrainViewer.value) return;
+    resize();
+    lastTime = 0;
+    animate(0);
   });
 }
+useDialogLayer(() => showTerrainViewer.value, '.terrain-view-container', exitTerrainView);
 
 function switchView(view: 'orbit' | 'focus'): void {
   currentView.value = view;
@@ -727,7 +742,7 @@ onMounted(() => {
   if (!props.yearData.length) return;
 
   if (!initThree()) {
-    supported.value = false;
+    emit('unavailable'); supported.value = false;
     return;
   }
 
@@ -736,7 +751,7 @@ onMounted(() => {
   animate(0);
 
   if (plateEl.value) {
-    plateEl.value.addEventListener('click', onMouseClick);
+    canvasEl.value?.addEventListener('click', onMouseClick);
 
     resizeObserver = new ResizeObserver(() => {
       window.clearTimeout(resizeTimer);
@@ -751,6 +766,7 @@ watch(() => [props.year, props.yearData], () => {
 }, { deep: true });
 
 onBeforeUnmount(() => {
+  window.clearTimeout(resizeTimer);
   cancelAnimationFrame(rafId);
 
   if (resizeObserver) {
@@ -758,25 +774,11 @@ onBeforeUnmount(() => {
     resizeObserver = null;
   }
 
-  if (plateEl.value) {
-    plateEl.value.removeEventListener('click', onMouseClick);
-  }
+  canvasEl.value?.removeEventListener('click', onMouseClick);
 
   controls?.dispose();
 
-  planets.forEach((planet) => {
-    if (planet.mesh) {
-      planet.mesh.geometry.dispose();
-      (planet.mesh.material as THREE.Material).dispose();
-    }
-  });
-
-  physicsBodies3D = [];
-
-  orbitLines.forEach((line) => {
-    line.geometry.dispose();
-    (line.material as THREE.Material).dispose();
-  });
+  releaseGalaxyObjects(planets, orbitLines);
 
   if (starField) {
     starField.geometry.dispose();
@@ -788,7 +790,8 @@ onBeforeUnmount(() => {
     (centerGlow.material as THREE.Material).dispose();
   }
 
-  pmrem?.dispose();
+  environment?.dispose();
+  environment = null;
   renderer?.dispose();
 
   renderer = null;
@@ -1015,5 +1018,27 @@ onBeforeUnmount(() => {
   font-family: var(--mono), monospace;
   font-size: 12px;
   letter-spacing: 0.14em;
+}
+.galaxy-month { color-scheme: dark; background: #101522; }
+@media (max-width: 760px), (pointer: coarse) and (max-width: 1024px) {
+  .galaxy-controls {
+    bottom: 4px;
+    display: grid;
+    width: calc(100% - 8px);
+    grid-template-columns: 1fr 1fr 1.4fr;
+    gap: 4px;
+    padding: 4px;
+  }
+  .control-btn { min-width: 0; min-height: 44px; padding: 2px; }
+  .galaxy-month { grid-column: 1/-1; font-size: 14px; }
+  .planet-info-panel {
+    top: 4px;
+    right: 4px;
+    width: min(280px, 100% - 8px);
+    max-height: calc(100% - 116px);
+    overflow-y: auto;
+    padding: 14px;
+  }
+  .planet-action-btn, .planet-info-close { min-height: 44px; min-width: 44px; }
 }
 </style>

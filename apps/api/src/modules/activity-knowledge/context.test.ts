@@ -27,6 +27,8 @@ describe('compact MCP week context', () => {
     const result = await getWeekContext(user, '2026-08-30');
 
     expect(result).toMatchObject({ weekStart: '2026-08-24', status: 'ready', goals: [{ id: 3, title: 'Publish research' }] });
+    expect(query.mock.calls[2][0]).toContain('FROM activity_goal_snapshots');
+    expect(query.mock.calls[2][1]).toEqual([7, '2026-08-24']);
     expect(result.intelligence).toMatchObject({ progress: 'advanced', goalAlignment: 'supporting' });
     expect(JSON.stringify(result)).not.toMatch(/rawTranscript|message history|compact_payload/i);
     expect(query.mock.calls.every(([, params]) => !Array.isArray(params) || params[0] === 7)).toBe(true);
@@ -67,4 +69,34 @@ describe('compact MCP week context', () => {
     expect(Buffer.byteLength(JSON.stringify(result), 'utf8')).toBeLessThanOrEqual(WEEK_CONTEXT_MAX_BYTES);
     expect(result.intelligence?.summary).toBeTruthy();
   });
+});
+
+it('finishes compacting oversized goals even when every goal has one remaining signal', async () => {
+  const text = '记录'.repeat(2000);
+  const goals = Array.from({ length: 12 }, (_, index) => ({
+    id: index + 1, title: text, description: text, priority_rank: index, time_horizon: 'short', domain: text, success_signals: [text],
+  }));
+  query.mockReset().mockResolvedValueOnce([[{ status: 'ready', content: {
+    ...weeklyContent, outputs: Array(8).fill(text), openLoops: Array(8).fill(text), suggestedNextFocus: Array(3).fill(text),
+  } }]]).mockResolvedValueOnce([[]]).mockResolvedValueOnce([goals]);
+  const byteLength = Buffer.byteLength.bind(Buffer);
+  let checks = 0;
+  const spy = vi.spyOn(Buffer, 'byteLength').mockImplementation((value, encoding) => {
+    if (++checks > 100) throw new Error('context compaction stopped making progress');
+    return byteLength(value, encoding);
+  });
+  try {
+    const result = await getWeekContext(user, '2026-08-24');
+    expect(byteLength(JSON.stringify(result), 'utf8')).toBeLessThanOrEqual(WEEK_CONTEXT_MAX_BYTES);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it('never returns dirty prior source text from a retained weekly JSON value', async () => {
+  query.mockReset().mockResolvedValueOnce([[{ status: 'dirty', content: weeklyContent }]])
+    .mockResolvedValueOnce([[]]).mockResolvedValueOnce([[]]);
+  const result = await getWeekContext(user, '2026-08-24');
+  expect(result.intelligence).toBeNull();
+  expect(JSON.stringify(result)).not.toContain(weeklyContent.summary);
 });

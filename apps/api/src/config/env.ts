@@ -29,7 +29,7 @@ const envSchema = z.object({
   AI_INTAKE_MODEL: z.string().optional().default(''),
   AI_REVIEW_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
   AI_ANTHROPIC_VERSION: z.string().default('2023-06-01'),
-  // 新用户 AI 速记默认 Key：注册时自动写入 user_settings（不入 git，仅服务端 .env）
+  // 新用户 AI 速记预设仅在服务端解析，注册时只保存引用。
   AI_USER_DEFAULT_API_KEY: z.string().optional().default(''),
   AI_USER_DEFAULT_BASE_URL: z.string().optional().default(''),
   AI_USER_DEFAULT_MODEL: z.string().optional().default(''),

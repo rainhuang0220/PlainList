@@ -17,7 +17,9 @@ interface DesktopApiResponse {
 
 interface DesktopApiBridge {
   api?: {
+    cancel?: (requestId: string) => Promise<void>;
     request: (payload: {
+      requestId: string;
       method: HttpMethod;
       path: string;
       body?: unknown;
@@ -87,96 +89,89 @@ function formatApiError(status: number, message: string, path: string): string {
   return httpErrorMessage(status, message, path);
 }
 
-function mergeTimeoutSignal(external: AbortSignal | undefined, ms: number): {
-  signal: AbortSignal;
-  didTimeout: () => boolean;
-  cleanup: () => void;
-} {
-  const controller = new AbortController();
-  let timedOut = false;
-  const timer = window.setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, ms);
-
-  const onExternalAbort = () => controller.abort();
-  if (external) {
-    if (external.aborted) {
-      controller.abort();
-    } else {
-      external.addEventListener('abort', onExternalAbort, { once: true });
-    }
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly kind: 'http' | 'network' | 'timeout' | 'invalid') {
+    super(message);
   }
+}
 
-  return {
-    signal: controller.signal,
-    didTimeout: () => timedOut,
-    cleanup: () => {
-      window.clearTimeout(timer);
-      external?.removeEventListener('abort', onExternalAbort);
-    },
-  };
+function cancelled() {
+  return new DOMException('请求已取消。', 'AbortError');
 }
 
 export function useApi() {
+  // Keep the original Pinia instance even when a timer runs after a new login.
+  const auth = useAuthStore();
   async function request<T>(method: HttpMethod, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-    const auth = useAuthStore();
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
+    const session = auth.sessionSignal;
+    const version = auth.sessionVersion;
+    if (session.aborted || signal?.aborted) throw cancelled();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (auth.token) headers.Authorization = `Bearer ${auth.token}`;
 
-    if (auth.token) {
-      headers.Authorization = `Bearer ${auth.token}`;
+    const desktop = desktopApiBridge();
+    const requestId = desktop ? crypto.randomUUID() : '';
+    const controller = new AbortController();
+    let timedOut = false;
+    let rejectAbort!: (reason: Error) => void;
+    const aborted = new Promise<never>((_, reject) => { rejectAbort = reject; });
+    function abort() {
+      if (controller.signal.aborted) return;
+      controller.abort();
+      rejectAbort(cancelled());
+      void desktop?.cancel?.(requestId).catch(() => {});
     }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      abort();
+    }, timeoutForPath(path));
+    session.addEventListener('abort', abort, { once: true });
+    signal?.addEventListener('abort', abort, { once: true });
 
-    const timeout = mergeTimeoutSignal(signal, timeoutForPath(path));
-    let response: Response;
-    try {
-      const desktop = desktopApiBridge();
+    async function send() {
       if (desktop) {
         const result = await desktop.request({
-          method,
-          path,
-          body,
-          authorization: headers.Authorization,
+          requestId, method, path, body, authorization: headers.Authorization,
         });
-        response = new Response(result.body, {
-          status: result.status,
-          statusText: result.statusText,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      } else {
-        response = await fetch(apiRequestUrl(API_BASE, path), {
-          method,
-          headers,
-          body: body === undefined ? undefined : JSON.stringify(body),
-          signal: timeout.signal,
+        return new Response(result.status === 204 ? null : result.body, {
+          status: result.status, statusText: result.statusText,
         });
       }
+      return fetch(apiRequestUrl(API_BASE, path), {
+        method, headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller.signal,
+      });
+    }
+
+    try {
+      const response = await Promise.race([send(), aborted]).catch(() => {
+        throw new ApiError(connectionErrorMessage(false), 0, 'network');
+      });
+      const result = response.status === 204 ? undefined : await Promise.race([
+        response.ok ? response.json() : response.json().catch(() => ({})), aborted,
+      ]);
+      if (!response.ok) {
+        const message = typeof result?.error === 'string' ? result.error : response.statusText;
+        if (response.status === 401 && headers.Authorization && version === auth.sessionVersion
+            && !controller.signal.aborted && !['/auth/login', '/auth/register'].includes(path)) {
+          auth.expired = true;
+        }
+        throw new ApiError(formatApiError(response.status, message, path), response.status, 'http');
+      }
+      if (version !== auth.sessionVersion || controller.signal.aborted) throw cancelled();
+      return result as T;
     } catch (error) {
-      const timedOut = timeout.didTimeout();
-      timeout.cleanup();
-      if (!timedOut && error instanceof DOMException && error.name === 'AbortError') {
-        throw error;
-      }
-      if (!timedOut && error instanceof Error && /aborted/i.test(error.message)) {
-        throw new Error('请求已取消。');
-      }
-      throw new Error(connectionErrorMessage(timedOut));
+      if (timedOut) throw new ApiError(connectionErrorMessage(true), 0, 'timeout');
+      if (controller.signal.aborted || version !== auth.sessionVersion) throw cancelled();
+      if (error instanceof ApiError) throw error;
+      if (error instanceof SyntaxError) throw new ApiError('服务返回的数据格式异常，请重试。', 0, 'invalid');
+      throw new ApiError(connectionErrorMessage(false), 0, 'network');
+    } finally {
+      clearTimeout(timer);
+      session.removeEventListener('abort', abort);
+      signal?.removeEventListener('abort', abort);
     }
-    timeout.cleanup();
-
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({ error: response.statusText }));
-      const message = typeof error.error === 'string' ? error.error : response.statusText;
-      throw new Error(formatApiError(response.status, message, path));
-    }
-
-    if (response.status === 204) {
-      return undefined as T;
-    }
-
-    return response.json() as Promise<T>;
   }
 
   return {

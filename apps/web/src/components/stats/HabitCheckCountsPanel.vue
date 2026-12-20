@@ -34,19 +34,12 @@
 </template>
 
 <script setup>
-import { aggregateDurationStats } from '@plainlist/shared'
 import { computed, ref } from 'vue'
-import { useChecksStore } from '@/features/checks/model/useChecksStore'
-import { usePlansStore } from '@/features/plans/model/usePlansStore'
 import { useI18nStore } from '@/shared/i18n/useI18nStore'
 
-const props = defineProps({
-  from: { type: String, required: true },
-  to: { type: String, required: true },
-})
+// Totals are intentionally independent of the hours chart's hidden/merged plans.
+const props = defineProps({ items: { type: Array, required: true } })
 
-const plansStore = usePlansStore()
-const checksStore = useChecksStore()
 const i18n = useI18nStore()
 function t(key, fallback, params) {
   return i18n.t(key, fallback, params)
@@ -54,19 +47,8 @@ function t(key, fallback, params) {
 
 const expanded = ref(false)
 
-const items = computed(() =>
-  aggregateDurationStats({
-    plans: plansStore.plans,
-    checks: checksStore.checks,
-    from: props.from,
-    to: props.to,
-    // Habit counts stay independent of hour-chart hide/merge prefs.
-    prefs: { hiddenPlanIds: [], merges: [] },
-  }).habitCounts,
-)
-
 const totalCount = computed(() =>
-  items.value.reduce((sum, item) => sum + item.count, 0),
+  props.items.reduce((sum, item) => sum + item.count, 0),
 )
 </script>
 

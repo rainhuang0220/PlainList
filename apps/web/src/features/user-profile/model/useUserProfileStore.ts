@@ -5,11 +5,31 @@ import type {
   UserProfileTraitRecord,
 } from '@plainlist/shared';
 import { defineStore } from 'pinia';
-import { ref } from 'vue';
+import { reactive, ref } from 'vue';
 import { useApi } from '@/shared/api/useApi';
 
 export const useUserProfileStore = defineStore('userProfile', () => {
   const { get, patch, post } = useApi();
+
+  type Edit = Pick<UserProfileTraitRecord, 'title' | 'impactRatio'> & { userSummary: string };
+  const drafts = reactive<Record<number, Edit>>({});
+  const base = new Map<number, Edit>();
+  let readId = 0;
+  const changed = new Map<number, number>();
+  let revision = 0;
+  function editFor(trait: UserProfileTraitRecord) {
+    const id = trait.id;
+    const previous = base.get(id);
+    const next = { title: trait.title, userSummary: trait.userSummary ?? trait.generatedSummary, impactRatio: trait.impactRatio };
+    const draft = drafts[id] ??= { ...next };
+    if (previous) {
+      if (draft.title === previous.title) draft.title = next.title;
+      if (draft.userSummary === previous.userSummary) draft.userSummary = next.userSummary;
+      if (draft.impactRatio === previous.impactRatio) draft.impactRatio = next.impactRatio;
+    }
+    base.set(id, next);
+    return draft;
+  }
 
   const traits = ref<UserProfileTraitRecord[]>([]);
   const lastRun = ref<UserProfileResponse['lastRun']>(null);
@@ -19,18 +39,23 @@ export const useUserProfileStore = defineStore('userProfile', () => {
   const error = ref('');
 
   async function fetch() {
+    const request = ++readId;
+    const before = revision;
     loading.value = true;
     error.value = '';
     try {
       const response = await get<UserProfileResponse>('/user-profile');
-      traits.value = response.traits;
+      if (request !== readId) return response;
+      traits.value = response.traits.map(trait => (changed.get(trait.id) ?? 0) > before
+        ? traits.value.find(item => item.id === trait.id) ?? trait : trait);
+      traits.value.forEach(editFor);
       lastRun.value = response.lastRun ?? null;
       return response;
     } catch (caughtError) {
       error.value = caughtError instanceof Error ? caughtError.message : 'Failed to load user profile';
       throw caughtError;
     } finally {
-      loading.value = false;
+      if (request === readId) loading.value = false;
     }
   }
 
@@ -54,11 +79,15 @@ export const useUserProfileStore = defineStore('userProfile', () => {
     userSummary?: string | null;
     impactRatio?: number;
     enabled?: boolean;
+    resetOverrides?: boolean;
   }) {
     saving.value = true;
     error.value = '';
     try {
       const updated = await patch<UserProfileTraitRecord>(`/user-profile/${id}`, payload);
+      changed.set(id, ++revision);
+      if (payload.resetOverrides) delete drafts[id];
+      editFor(updated);
       traits.value = traits.value.map((trait) => (trait.id === id ? updated : trait));
       return updated;
     } catch (caughtError) {
@@ -74,6 +103,10 @@ export const useUserProfileStore = defineStore('userProfile', () => {
   }
 
   function clear() {
+    readId++;
+    changed.clear();
+    base.clear();
+    for (const key of Object.keys(drafts)) delete drafts[Number(key)];
     traits.value = [];
     lastRun.value = null;
     loading.value = false;
@@ -84,6 +117,8 @@ export const useUserProfileStore = defineStore('userProfile', () => {
 
   return {
     traits,
+    drafts,
+    editFor,
     lastRun,
     loading,
     analyzing,

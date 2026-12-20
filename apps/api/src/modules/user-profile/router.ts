@@ -15,7 +15,7 @@ function respondError(error: unknown, res: any): void {
   }
 
   const status = typeof error === 'object' && error && 'status' in error ? Number((error as { status: number }).status) : 500;
-  res.status(status).json({ error: error instanceof Error ? error.message : 'server error' });
+  res.status(status).json({ error: status < 500 && error instanceof Error ? error.message : '画像处理失败，请稍后重试。' });
 }
 
 export const userProfileRouter = Router();

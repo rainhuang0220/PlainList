@@ -8,7 +8,6 @@ import type {
   PlanType,
 } from '@plainlist/shared';
 import {
-  aiIntakeDirectivesSchema,
   aiIntakeDiscardedSchema,
   aiIntakeItemSchema,
   aiIntakeRequestSchema,
@@ -35,44 +34,24 @@ function serviceError(status: number, message: string): Error & { status: number
 
 const DEFAULT_TIME = '09:00';
 
-const CLEAR_VERB = '(清空|清掉|清除|清一下|清下|清理|删掉|删除|去掉|抹掉|重置|重排)';
-const CLEAR_QUALIFIER_TODAY = '(今天|今日|当前|现在)';
-const CLEAR_QUALIFIER_SCOPE = '(所有|全部|这些|那些)';
-const CLEAR_TARGET = '(日程|任务|计划|安排|清单|事项|todo|to-do|to do)';
-
-const CLEAR_VERB_BEFORE_QUALIFIER = new RegExp(
-  CLEAR_VERB
-    + '\\s*(一下|掉)?\\s*(?:'
-    + CLEAR_QUALIFIER_TODAY + '\\s*' + CLEAR_QUALIFIER_SCOPE + '?\\s*的?\\s*' + CLEAR_TARGET + '?'
-    + '|'
-    + CLEAR_QUALIFIER_SCOPE + '\\s*' + CLEAR_QUALIFIER_TODAY + '?\\s*的?\\s*' + CLEAR_TARGET + '?'
-    + '|'
-    + '的?\\s*' + CLEAR_TARGET
-    + ')',
-  'i',
-);
-
-const CLEAR_QUALIFIER_BEFORE_VERB = new RegExp(
-  '把?\\s*(?:'
-    + CLEAR_QUALIFIER_TODAY + '\\s*的?\\s*' + CLEAR_QUALIFIER_SCOPE + '?\\s*' + CLEAR_TARGET + '?'
-    + '|'
-    + CLEAR_QUALIFIER_SCOPE + '\\s*' + CLEAR_QUALIFIER_TODAY + '?\\s*的?\\s*' + CLEAR_TARGET + '?'
-    + '|'
-    + '的?\\s*' + CLEAR_TARGET
-    + ')'
-    + '\\s*(全部|都|一并)?\\s*'
-    + CLEAR_VERB
-    + '\\s*(一下|掉)?',
+// Only a complete command in the user's own text may offer the opt-in.
+// Never promote model output, fragments, housekeeping tasks, or questions.
+const TODAY_LIST = '(?:今天|今日)的?(?:所有|全部)?的?(?:待办(?:事项)?|日程|任务|计划|安排|清单|事项|todos?|to-dos?)';
+const CLEAR_COMMAND = new RegExp(
+  '^(?:请)?(?:帮我)?(?:先)?(?:(?:清空|清除|删除|删掉)' + TODAY_LIST
+    + '|把?' + TODAY_LIST + '(?:全部|都)?(?:清空|清除|删除|删掉))$',
   'i',
 );
 
 function detectClearIntent(text: string): { hit: boolean; matchedText?: string } {
-  const verbFirst = text.match(CLEAR_VERB_BEFORE_QUALIFIER);
-  const qualFirst = text.match(CLEAR_QUALIFIER_BEFORE_VERB);
-  const match = verbFirst ?? qualFirst;
-  if (!match) return { hit: false };
-  const snippet = match[0].replace(/^[\s，,。;；、:：]+/, '').trim();
-  return { hit: true, matchedText: snippet.slice(0, 200) };
+  if (/[?？]|不要|不想|不用|不能|别|取消|算了|撤销|保留|留下|除了|除外|只删|只清|如果|假如|举例|例如|能否|是否/.test(text)) {
+    return { hit: false };
+  }
+  const [first] = text.split(/[，,。;；！!\n]/);
+  const command = first.trim();
+  return CLEAR_COMMAND.test(command.replace(/\s+/g, ''))
+    ? { hit: true, matchedText: command.slice(0, 200) }
+    : { hit: false };
 }
 
 function describeReferenceContext(referenceDate: string): string {
@@ -310,7 +289,6 @@ function coerceMisplacedDiscardedEntry(candidate: unknown): {
 function normalizeAiResponse(raw: unknown): {
   items: AiIntakeItem[];
   discarded: AiIntakeDiscarded[];
-  directives?: AiIntakeDirectives;
   summary?: string;
   advice?: string;
 } {
@@ -320,7 +298,6 @@ function normalizeAiResponse(raw: unknown): {
 
   const itemsValue = (raw as { items?: unknown }).items;
   const discardedValue = (raw as { discarded?: unknown }).discarded;
-  const directivesValue = (raw as { directives?: unknown }).directives;
   const summaryValue = (raw as { summary?: unknown }).summary;
   const adviceValue = (raw as { advice?: unknown }).advice;
 
@@ -406,44 +383,11 @@ function normalizeAiResponse(raw: unknown): {
     return left.time.localeCompare(right.time);
   });
 
-  let directives: AiIntakeDirectives | undefined;
-  if (directivesValue && typeof directivesValue === 'object') {
-    const draft = directivesValue as {
-      clearTodayTodos?: unknown;
-      clearReason?: unknown;
-      matchedText?: unknown;
-    };
-    const parsed = aiIntakeDirectivesSchema.safeParse({
-      clearTodayTodos: typeof draft.clearTodayTodos === 'boolean' ? draft.clearTodayTodos : undefined,
-      clearReason: typeof draft.clearReason === 'string' ? draft.clearReason.trim().slice(0, 280) : undefined,
-      matchedText: typeof draft.matchedText === 'string' ? draft.matchedText.trim().slice(0, 400) : undefined,
-    });
-    if (parsed.success) {
-      directives = parsed.data;
-    }
-  }
-
   return {
     items,
     discarded,
-    directives,
     summary: typeof summaryValue === 'string' ? summaryValue.trim().slice(0, 600) : undefined,
     advice: typeof adviceValue === 'string' ? adviceValue.trim().slice(0, 600) : undefined,
-  };
-}
-
-function mergeDirectives(
-  aiDirectives: AiIntakeDirectives | undefined,
-  regexHit: { hit: boolean; matchedText?: string },
-): AiIntakeDirectives | undefined {
-  const aiHit = aiDirectives?.clearTodayTodos === true;
-  if (!aiHit && !regexHit.hit) return undefined;
-
-  return {
-    clearTodayTodos: true,
-    clearReason: aiDirectives?.clearReason
-      ?? '检测到"清空今日"类口令，将在加入新条目前批量删除当前 todo（习惯不受影响）。',
-    matchedText: aiDirectives?.matchedText ?? regexHit.matchedText,
   };
 }
 
@@ -467,10 +411,7 @@ async function requestModelIntake(text: string, referenceDate: string, userId: n
 
   let parsed = safeJsonParse(result.text);
   if (parsed === null) {
-    console.warn('[ai-intake] first pass was not JSON, retrying with strict prompt', {
-      model: result.model,
-      preview: result.text.slice(0, 160),
-    });
+    console.warn('[ai-intake] AI_INTAKE_JSON_RETRY');
     const scheduleHint = buildScheduleHints(text);
     result = await chatComplete(aiConfig, {
       ...baseRequest,
@@ -494,27 +435,24 @@ async function requestModelIntake(text: string, referenceDate: string, userId: n
   const normalized = normalizeAiResponse(parsed);
   const items = applyScheduleCorrections(text, normalized.items);
   const regexHit = detectClearIntent(text);
-  const directives = mergeDirectives(normalized.directives, regexHit);
+  // A partial parse can still be useful for appending. Never offer a
+  // replacement if any model entry was invalid, salvaged or dropped.
+  const rawItems = (parsed as { items?: unknown } | null)?.items;
+  const canOfferClear = regexHit.hit && Array.isArray(rawItems) && rawItems.length === items.length
+    && rawItems.every(item => aiIntakeItemSchema.safeParse(item).success);
+  const directives: AiIntakeDirectives | undefined = canOfferClear ? {
+    clearTodayTodos: true,
+    clearReason: '可选择清空今天未完成的任务。习惯和已完成的任务会保留。',
+    matchedText: regexHit.matchedText,
+  } : undefined;
   if (
     items.length === 0
     && normalized.discarded.length === 0
     && !directives?.clearTodayTodos
   ) {
-    const rawPreview = result.text.slice(0, 800).replace(/\s+/g, ' ');
-    const parseStatus = parsed === null
-      ? 'JSON.parse 失败（模型没输出合法 JSON）'
-      : `JSON 解析成功但 items/discarded 为空或全部 schema 校验未通过；解析后顶层键=[${
-          parsed && typeof parsed === 'object' ? Object.keys(parsed).join(',') : 'non-object'
-        }]`;
-    console.error('[ai-intake] upstream returned no usable items.', {
-      model: result.model,
-      parseStatus,
-      rawPreview,
-    });
-    throw serviceError(
-      502,
-      `模型返回无法整理为日程（${parseStatus}）。若使用 Flash 轻量模型，可换 DeepSeek-V3 或调大 max_tokens；原文前 200 字：${rawPreview.slice(0, 200)}`,
-    );
+    const code = parsed === null ? 'AI_INTAKE_INVALID_JSON' : 'AI_INTAKE_EMPTY';
+    console.error('[ai-intake]', code);
+    throw serviceError(502, '模型返回无法整理为日程，请重新整理或调整输入。(' + code + ')');
   }
   return { ...normalized, items, directives, model: result.model };
 }

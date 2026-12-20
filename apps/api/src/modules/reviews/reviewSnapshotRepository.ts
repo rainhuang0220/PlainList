@@ -138,7 +138,7 @@ export function createMysqlReviewSnapshotRepository(query: SqlQuery): ReviewSnap
              claim_token = ?, lease_expires_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL 6 MINUTE)
          WHERE user_id = ? AND review_as_of_date = ?
            AND (status IN ('pending', 'error')
-                OR (status = 'generating' AND lease_expires_at < UTC_TIMESTAMP()))
+                OR (status = 'generating' AND lease_expires_at <= UTC_TIMESTAMP()))
            AND attempt_count < 2`,
         [claimToken, userId, reviewAsOfDate],
       ) as [{ affectedRows?: number }];

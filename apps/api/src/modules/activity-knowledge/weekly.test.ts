@@ -18,3 +18,15 @@ describe('persistent weekly intelligence', () => {
   expect(chatComplete).not.toHaveBeenCalled();
  });
 });
+
+it('accepts object columns, ignores invalid shapes and does not expose a dirty previous week', async () => {
+  const content = { dateKey: '2026-08-30', mainProgress: 'one', outputs: [], learnings: [], unresolved: [], evidenceFactIds: [] };
+  const daily = [{ id: 3, date_key: content.dateKey, content, input_hash: 'a', status: 'ready' }, { id: 4, date_key: '2026-08-29', content: '{broken', input_hash: 'b', status: 'ready' }];
+  for (const status of ['dirty', 'ready']) {
+    const input_hash = canonicalHash({ weekStart: '2026-08-24', promptVersion: 'weekly-v1', daily: [{ id: 3, dateKey: content.dateKey, content, inputHash: 'a' }], goals: [] });
+    query.mockResolvedValueOnce([daily]).mockResolvedValueOnce([[]]).mockResolvedValueOnce([[{ status, input_hash, content: { summary: 'stored' } }]]);
+    const result = await generateWeeklyIntelligence(user, '2026-08-24');
+    expect(result.cached).toBe(status === 'ready');
+    expect(result.content).toEqual(status === 'ready' ? { summary: 'stored' } : undefined);
+  }
+});

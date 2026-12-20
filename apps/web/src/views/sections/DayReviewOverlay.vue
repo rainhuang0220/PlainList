@@ -2,7 +2,7 @@
   <Teleport to="body">
     <Transition name="review-shell">
       <div class="day-review-overlay" @click.self="emit('close')">
-        <section class="day-review">
+        <section class="day-review" role="dialog" aria-modal="true" :aria-label="review.title">
           <header class="day-review-head">
             <div class="day-review-copy">
               <div class="day-review-kicker">{{ t('calendar.review.kicker', 'Day review') }}</div>
@@ -12,13 +12,14 @@
               </div>
             </div>
             <div class="day-review-actions">
-              <div class="day-review-tabs" role="tablist">
+              <div class="day-review-tabs" role="group" :aria-label="t('calendar.review.kicker', 'Day review')">
                 <button
                   v-for="option in modeOptions"
                   :key="option.id"
                   class="day-review-tab"
                   :class="{ active: mode === option.id }"
                   type="button"
+                  :aria-pressed="mode === option.id"
                   @click="mode = option.id"
                 >
                   {{ option.label }}
@@ -33,9 +34,13 @@
             </div>
           </header>
 
-          <div v-if="orderedTasks.length" class="day-review-stage" :class="`mode-${mode}`">
+          <div v-if="orderedTasks.length || mode === 'galaxy'" class="day-review-stage" :class="`mode-${mode}`">
+            <div v-if="visualError" role="alert" class="review-fallback">
+              {{ t('calendar.review.graphic_error', '此设备暂时无法显示该视图。') }}
+              <button type="button" @click="mode = 'wall'">{{ t('calendar.review.back_to_wall', '返回任务墙') }}</button>
+            </div>
             <!-- WALL -->
-            <div v-if="mode === 'wall'" class="task-wall" :style="wallStyle">
+            <div v-else-if="mode === 'wall'" class="task-wall" :style="wallStyle">
               <article
                 v-for="item in orderedTasks"
                 :key="item.id"
@@ -67,6 +72,7 @@
             <!-- RELIEF 3D: three.js 写实浮雕 -->
             <ArchipelagoRelief3D
               v-else-if="mode === 'relief3d'"
+              @unavailable="visualError = true"
               :tasks="puzzleTasks"
               :date-key="review.dateKey"
             />
@@ -76,6 +82,7 @@
               v-else-if="mode === 'galaxy'"
               :year-data="yearGalaxyData"
               :year="currentYear"
+              @unavailable="visualError = true"
             />
 
             <!-- GRAVITY + PUZZLE share a measured free stage -->
@@ -128,12 +135,22 @@
                 </div>
               </template>
             </div>
+            <ol v-if="mode === 'puzzle' || mode === 'gravity'" class="review-task-list">
+              <li v-for="task in orderedTasks" :key="task.id">
+                {{ task.time }} · {{ task.name }} · {{ task.done ? t('tracker.done_col', 'Done') : t('calendar.review.pending', '未完成') }}
+              </li>
+            </ol>
           </div>
-
           <div v-else class="day-review-empty">
             {{ t('calendar.review.empty', 'No tasks were recorded on this day.') }}
           </div>
 
+          <div v-if="orderedTasks.length && !visualError && ['atlas', 'abstract', 'relief3d'].includes(mode)" class="review-legend">
+            {{ mode === 'atlas'
+              ? t('calendar.review.atlas_key', '▲ 已完成 · ○ 未完成')
+              : t('calendar.review.ink_key', '深色已完成 · 浅色未完成') }}
+            · {{ t('calendar.review.area_key', '每个岛代表一项任务，面积与时长无关') }}
+          </div>
           <button class="day-review-dismiss" type="button" @click.stop="emit('close')">
             {{ t('calendar.review.close', '关闭') }}
           </button>
@@ -144,8 +161,10 @@
 </template>
 
 <script setup lang="ts">
-import type { PlanType } from '@plainlist/shared';
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
+import { completionPctForDate, type PlanType } from '@plainlist/shared';
+import { useDialogLayer } from '@/shared/ui/useDialogLayer';
+import { useTodayKey } from '@/shared/clock/useTodayKey';
+import { computed, defineAsyncComponent, getCurrentInstance, nextTick, onBeforeUnmount, onErrorCaptured, reactive, ref, watch } from 'vue';
 import { useI18nStore } from '@/shared/i18n/useI18nStore';
 import { usePlansStore } from '@/features/plans/model/usePlansStore';
 import { useChecksStore } from '@/features/checks/model/useChecksStore';
@@ -176,6 +195,7 @@ type ReviewMode = 'wall' | 'gravity' | 'puzzle' | 'atlas' | 'abstract' | 'relief
 
 const props = defineProps<{
   review: DayReview;
+  dayScores?: ReadonlyMap<string, { pct: number; done: number; total: number }>;
 }>();
 
 const emit = defineEmits<{
@@ -193,11 +213,12 @@ function t(key: string, fallback: string, params?: Record<string, string | numbe
 const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June',
                      'July', 'August', 'September', 'October', 'November', 'December'];
 
+const todayKey = useTodayKey();
 const currentYear = computed(() => {
   if (props.review.dateKey) {
     return parseInt(props.review.dateKey.split('-')[0], 10);
   }
-  return new Date().getFullYear();
+  return Number(todayKey.value.slice(0, 4));
 });
 
 interface MonthGalaxyData {
@@ -211,7 +232,6 @@ interface MonthGalaxyData {
 
 const yearGalaxyData = computed<MonthGalaxyData[]>(() => {
   const year = currentYear.value;
-  const allPlans = plansStore.plans;
   const data: MonthGalaxyData[] = [];
 
   for (let month = 0; month < 12; month++) {
@@ -222,21 +242,18 @@ const yearGalaxyData = computed<MonthGalaxyData[]>(() => {
 
     for (let day = 1; day <= daysInMonth; day++) {
       const dateKey = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-      const completedForDay = allPlans.filter((plan) => checksStore.isChecked(plan.id, dateKey));
-      const completionRate = allPlans.length > 0
-        ? Math.round((completedForDay.length / allPlans.length) * 100)
-        : 0;
-
+      const score = props.dayScores
+        ? props.dayScores.get(dateKey)
+        : dateKey <= todayKey.value ? completionPctForDate(plansStore.plans, checksStore.checks, dateKey) : null;
       days.push({
         day,
         dateKey,
-        completedCount: completedForDay.length,
-        totalCount: allPlans.length,
-        completionRate,
+        completedCount: score?.done ?? 0,
+        totalCount: score?.total ?? 0,
+        completionRate: score?.pct ?? 0,
       });
-
-      monthCompletedTotal += completedForDay.length;
-      monthTotalTasks += allPlans.length;
+      monthCompletedTotal += score?.done ?? 0;
+      monthTotalTasks += score?.total ?? 0;
     }
 
     data.push({
@@ -253,6 +270,14 @@ const yearGalaxyData = computed<MonthGalaxyData[]>(() => {
 });
 
 const mode = ref<ReviewMode>('wall');
+const visualError = ref(false);
+if (getCurrentInstance()) {
+  onErrorCaptured(() => {
+    if (mode.value === 'wall') return;
+    visualError.value = true;
+    return false;
+  });
+}
 const modeOptions = computed<{ id: ReviewMode; label: string }[]>(() => [
   { id: 'wall', label: t('calendar.review.wall', 'Wall') },
   { id: 'gravity', label: t('calendar.review.physics', 'Gravity') },
@@ -471,7 +496,7 @@ const puzzleItems = computed(() => {
     return tasks.map((task) => ({ task, path: '', labelStyle: { opacity: '0' } as Record<string, string> }));
   }
 
-  const { cols, rows, slots } = puzzleGrid(tasks.length);
+  const { slots } = puzzleGrid(tasks.length);
   const slotByCell = new Map<string, PuzzleSlot>();
   for (const slot of slots) slotByCell.set(`${slot.row}:${slot.col}`, slot);
 
@@ -522,6 +547,11 @@ function measureStage() {
 }
 
 function triggerGravity() {
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    gravityArmed.value = false;
+    gravitySettled.value = true;
+    return;
+  }
   // place cards at their drop height with transitions disabled, then arm + release
   gravityArmed.value = false;
   gravitySettled.value = false;
@@ -550,6 +580,7 @@ async function enterFreeMode() {
 }
 
 watch(mode, (value) => {
+  visualError.value = false;
   if (value === 'wall') {
     if (resizeObserver) {
       resizeObserver.disconnect();
@@ -571,6 +602,7 @@ onBeforeUnmount(() => {
     resizeObserver = null;
   }
 });
+useDialogLayer(() => true, '.day-review', () => emit('close'));
 </script>
 
 <style scoped>
@@ -644,12 +676,13 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 10px;
   flex: 0 0 auto;
-  max-width: min(100%, 560px);
+  max-width: min(100%, 720px);
 }
 
 .day-review-tabs {
   display: inline-flex;
-  max-width: min(62vw, 420px);
+  max-width: 100%;
+  flex-wrap: wrap;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
   border: 1px solid var(--faint);
@@ -934,7 +967,23 @@ onBeforeUnmount(() => {
   opacity: 0;
 }
 
-@media (max-width: 760px) {
+.review-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: center;
+  justify-content: center;
+}
+.review-fallback button { min-height: 44px; padding: 0 14px; color: inherit; background: var(--surface); border: 1px solid var(--mid); }
+.review-legend { padding: 4px 16px 10px; text-align: center; font-size: 13px; color: var(--mid); }
+.day-review-stage > .review-task-list {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+@media (max-width: 760px), (pointer: coarse) and (max-width: 1024px) {
   .day-review-head {
     flex-direction: column;
     gap: 10px;
@@ -949,9 +998,25 @@ onBeforeUnmount(() => {
   }
 
   .day-review-tabs {
-    flex: 1 1 auto;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    width: 100%;
     max-width: none;
   }
+
+  .day-review-tab {
+    min-height: 44px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding: 2px;
+    letter-spacing: 0;
+    font-size: 12px;
+  }
+
+  .day-review-tab:last-child { grid-column: span 2; }
+  .day-review-tab:nth-child(n+5) { border-top: 1px solid var(--faint); }
+  .day-review-copy { padding-right: 52px; }
+
 
   .day-review-title {
     font-size: clamp(20px, 6.5vw, 28px);
@@ -962,11 +1027,15 @@ onBeforeUnmount(() => {
   }
 
   .day-review-close {
-    width: 40px;
-    height: 40px;
+    position: absolute;
+    top: 12px;
+    right: 14px;
+    width: 44px;
+    height: 44px;
   }
 
   .task-wall {
+    grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
     gap: 8px;
     padding-top: 10px;
   }
@@ -979,5 +1048,12 @@ onBeforeUnmount(() => {
     margin-left: 12px;
     margin-right: 12px;
   }
+}
+@media (max-height: 450px) {
+  .day-review { overflow-y: auto; }
+  .day-review-stage { min-height: 260px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .review-shell-enter-active, .review-shell-leave-active, .task-physics-card { transition: none; }
 }
 </style>

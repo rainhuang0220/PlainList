@@ -11,6 +11,7 @@
     "start": "node dist/server.js",
     "lint": "eslint src --ext .ts",
     "test": "vitest run src",
+    "test:mysql": "vitest run integration/",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "recompose-daily": "tsx src/modules/chatgpt-activity/recomposeCli.ts"
   },

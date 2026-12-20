@@ -16,3 +16,8 @@ export const durationChartPrefsSchema = z.object({
   hiddenPlanIds: z.array(z.number().int().positive()),
   merges: z.array(durationChartMergeSchema),
 });
+
+export const versionedDurationChartPrefsSchema = durationChartPrefsSchema.extend({
+  version: z.number().int().nonnegative().safe(),
+});
+export type VersionedDurationChartPrefs = z.infer<typeof versionedDurationChartPrefsSchema>;

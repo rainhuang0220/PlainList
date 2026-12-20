@@ -11,6 +11,8 @@ export type ReviewSaveCoordinatorDeps = {
 
 type DateSlot = {
   pending: string | undefined;
+  active?: string;
+  paused?: boolean;
   run: Promise<void> | null;
   timer: ReturnType<typeof setTimeout> | null;
   status: ReviewSaveStatus;
@@ -52,7 +54,7 @@ export function createReviewSaveCoordinator(deps: ReviewSaveCoordinatorDeps) {
     const slot = ensure(dateKey);
     clearTimer(slot);
 
-    if (slot.run) {
+    while (slot.run) {
       try {
         await slot.run;
       } catch {
@@ -60,14 +62,15 @@ export function createReviewSaveCoordinator(deps: ReviewSaveCoordinatorDeps) {
       }
     }
 
-    if (slot.pending === undefined) {
+    if (slot.paused || slot.pending === undefined) {
       return;
     }
 
     const run = (async () => {
-      while (slot.pending !== undefined) {
+      while (slot.pending !== undefined && !slot.paused) {
         const content = slot.pending;
         slot.pending = undefined;
+        slot.active = content;
         emit(dateKey, 'saving');
         try {
           await deps.persist(dateKey, content);
@@ -77,9 +80,11 @@ export function createReviewSaveCoordinator(deps: ReviewSaveCoordinatorDeps) {
           }
           emit(dateKey, 'error');
           return;
+        } finally {
+          slot.active = undefined;
         }
       }
-      emit(dateKey, 'saved');
+      if (slot.pending === undefined) emit(dateKey, 'saved');
     })();
 
     slot.run = run;
@@ -97,26 +102,56 @@ export function createReviewSaveCoordinator(deps: ReviewSaveCoordinatorDeps) {
     slot.pending = content;
     emit(dateKey, 'dirty');
     clearTimer(slot);
+    if (slot.paused) return;
     slot.timer = setTimeoutFn(() => {
       slot.timer = null;
       void drain(dateKey);
     }, debounceMs);
   }
 
+  // Paused drafts remain recoverable even if Android backgrounds the app or
+  // logout calls flushAll. Only the editor can approve the next base version.
+  function pause(dateKey: string) {
+    const slot = ensure(dateKey);
+    clearTimer(slot);
+    slot.paused = true;
+  }
+
+  function resume(dateKey: string) {
+    const slot = ensure(dateKey);
+    slot.paused = false;
+    if (slot.pending !== undefined) schedule(dateKey, slot.pending);
+  }
+
+  function reset(dateKey: string) {
+    const slot = ensure(dateKey);
+    if (slot.active !== undefined) throw new Error('Cannot replace an in-flight diary');
+    clearTimer(slot);
+    slot.pending = undefined;
+    slot.paused = false;
+    emit(dateKey, 'idle');
+  }
+
   async function flush(dateKey: string): Promise<boolean> {
     try {
       await drain(dateKey);
-      return ensure(dateKey).status !== 'error';
+      return ensure(dateKey).pending === undefined && ensure(dateKey).status !== 'error';
     } catch {
       return false;
     }
   }
 
   async function flushAll(): Promise<void> {
-    const keys = [...slots.keys()];
-    for (const dateKey of keys) {
-      await flush(dateKey);
+    await Promise.all([...slots.keys()].map(flush));
+  }
+
+  function unsaved() {
+    const result: Record<string, string> = {};
+    for (const [date, slot] of slots) {
+      const text = slot.pending ?? slot.active;
+      if (text !== undefined) result[date] = text;
     }
+    return result;
   }
 
   function isDirty(dateKey: string): boolean {
@@ -124,7 +159,7 @@ export function createReviewSaveCoordinator(deps: ReviewSaveCoordinatorDeps) {
     if (!slot) {
       return false;
     }
-    return slot.pending !== undefined || slot.run !== null || slot.status === 'error';
+    return slot.pending !== undefined || slot.active !== undefined || slot.status === 'error';
   }
 
   function status(dateKey: string): ReviewSaveStatus {
@@ -143,8 +178,12 @@ export function createReviewSaveCoordinator(deps: ReviewSaveCoordinatorDeps) {
 
   return {
     schedule,
+    pause,
+    resume,
+    reset,
     flush,
     flushAll,
+    unsaved,
     isDirty,
     status,
     onStatus,

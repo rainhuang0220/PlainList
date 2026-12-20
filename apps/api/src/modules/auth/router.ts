@@ -31,8 +31,6 @@ export const authRouter = Router();
 
 authRouter.post('/register', async (req, res) => {
   const ip = getClientIp(req);
-  const username = loginUsername(req.body);
-
   try {
     const result = await registerUser(req.body);
     logAuthEvent({ kind: 'register-ok', ip, username: result.username });
@@ -74,5 +72,5 @@ authRouter.get('/accounts', async (_req, res) => {
 
 authRouter.get('/me', authMiddleware, (req, res) => {
   const user = (req as AuthRequest).user;
-  res.json({ username: user.username, isAdmin: user.isAdmin });
+  res.json({ userId: user.id, username: user.username, isAdmin: user.isAdmin });
 });

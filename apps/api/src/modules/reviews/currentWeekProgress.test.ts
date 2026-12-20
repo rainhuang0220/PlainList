@@ -140,3 +140,16 @@ describe('snapshot wiring', () => {
     expect(snapshot).toContain('isStaleCurrentWeekSnapshot');
   });
 });
+
+it('keeps separately attributed manual and derived entries on the same date', () => {
+  const evidence = currentWeekEvidence();
+  const day = evidence.days.find(item => item.chatgptJournal)!;
+  day.diary = '手写补充：今天签名仍未通过。';
+  for (const compose of [composeDeterministicCurrentWeekProgress, composeDeterministicWeeklyContent]) {
+    const text = compose(evidence)?.narrativeMarkdown;
+    expect(text).toContain('手写');
+    expect(text).toContain('仍未通过');
+    expect(text).toContain('ChatGPT');
+    expect(text).toContain('PlainList');
+  }
+});

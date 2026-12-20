@@ -35,8 +35,13 @@ if [[ -z "$VOL" || ! -d "$VOL/PlainList.app" ]]; then
 fi
 
 echo "安装到 /Applications…"
-pkill -f '/Applications/PlainList.app/Contents/MacOS/PlainList' 2>/dev/null || true
-sleep 0.3
+exe="$DEST/Contents/MacOS/PlainList"
+if [[ -e "$exe" ]] && /usr/sbin/lsof -t "$exe" >/dev/null 2>&1; then
+  echo "请先退出正在运行的 PlainList，再重新安装。"
+  hdiutil detach "$VOL" || true
+  rm -f "$TMP_DMG"
+  exit 1
+fi
 rm -rf "$DEST"
 ditto "$VOL/PlainList.app" "$DEST"
 

@@ -17,18 +17,26 @@ contextBridge.exposeInMainWorld('plainlistDesktop', {
     node: process.versions.node,
   },
   /** When set, marketplace routes the FishTime iframe here instead of cloud WakaTime. */
+  setFocusOrigin: origin => ipcRenderer.invoke('focus-bay:origin', origin),
+  fishTime: (userId, token, action) => ipcRenderer.invoke('fishtime:control', userId, token, action),
   fishtimeLocalUrl: FISHTIME_LOCAL_URL,
   api: {
     request: (payload) => ipcRenderer.invoke('desktop-api:request', payload),
+    cancel: (requestId) => ipcRenderer.invoke('desktop-api:cancel', requestId),
   },
   chatgptLocalSync: {
-    chooseDirectory: (userScope) => ipcRenderer.invoke('chatgpt-local-sync:choose-directory', userScope),
-    status: () => ipcRenderer.invoke('chatgpt-local-sync:status'),
-    scan: (userScope, bootstrapWindow) => ipcRenderer.invoke('chatgpt-local-sync:scan', userScope, bootstrapWindow),
-    acknowledge: (userScope, completed, summary, options) => ipcRenderer.invoke('chatgpt-local-sync:acknowledge', userScope, completed, summary, options),
-    setPaused: (paused) => ipcRenderer.invoke('chatgpt-local-sync:set-paused', paused),
-    disable: () => ipcRenderer.invoke('chatgpt-local-sync:disable'),
-    onSyncRequested: (listener) => { const callback = (_event, reason) => listener(reason); ipcRenderer.on('chatgpt-local-sync:requested', callback); return () => ipcRenderer.removeListener('chatgpt-local-sync:requested', callback); },
-    onChanged: (listener) => { const callback = () => listener(); ipcRenderer.on('chatgpt-local-sync:requested', callback); return () => ipcRenderer.removeListener('chatgpt-local-sync:requested', callback); },
+    activate: (userId, token) => ipcRenderer.invoke('chatgpt-local-sync:activate', userId, token),
+    stop: (ticket) => ipcRenderer.invoke('chatgpt-local-sync:stop', ticket),
+    chooseDirectory: (ticket) => ipcRenderer.invoke('chatgpt-local-sync:choose-directory', ticket),
+    status: (ticket) => ipcRenderer.invoke('chatgpt-local-sync:status', ticket),
+    scan: (ticket, bootstrapWindow) => ipcRenderer.invoke('chatgpt-local-sync:scan', ticket, bootstrapWindow),
+    acknowledge: (ticket, completed, summary, options) => ipcRenderer.invoke('chatgpt-local-sync:acknowledge', ticket, completed, summary, options),
+    setPaused: (ticket, paused) => ipcRenderer.invoke('chatgpt-local-sync:set-paused', ticket, paused),
+    disable: (ticket) => ipcRenderer.invoke('chatgpt-local-sync:disable', ticket),
+    onSyncRequested: (ticket, listener) => {
+      const callback = (_event, current, reason) => { if (ticket === current) listener(reason); };
+      ipcRenderer.on('chatgpt-local-sync:requested', callback);
+      return () => ipcRenderer.removeListener('chatgpt-local-sync:requested', callback);
+    },
   },
 });

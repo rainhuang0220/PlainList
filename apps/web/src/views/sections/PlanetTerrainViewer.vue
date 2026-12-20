@@ -492,6 +492,7 @@ onMounted(() => {
 watch(() => props.monthData, () => { labelsShown.value = false; render(); }, { deep: true });
 
 onBeforeUnmount(() => {
+  window.clearTimeout(resizeTimer);
   if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
 });
 </script>

@@ -1,12 +1,15 @@
 import {
-  chatgptActivityProgressSchema,
+  chatgptActivityProgressSchema, syncStateSchema,
   chatgptActivityReconcileSchema,
-  dateKeySchema,
+  dateKeySchema, createReviewClock, normalizeWeekStart, shiftDateKey, reviewWindowFor,
   DEFAULT_HISTORICAL_START_DATE,
   type AuthenticatedUser,
   type ChatgptActivityConnectionView,
   type ChatgptConnectionDisplayState,
 } from '@plainlist/shared';
+import { withTransaction } from '../../db/transaction';
+import { env } from '../../config/env';
+import { invalidateReviewDates } from '../reviews/invalidateReviewDates';
 import { pool } from '../../db/pool';
 import { resolveAiConfigForUser } from '../ai-intake/settings';
 import { aiProviderConfigured, chatComplete } from '../ai-shared/llm';
@@ -18,7 +21,8 @@ import {
   renderChatgptDailyJournal,
   type ChatgptJournalFact,
 } from './journal';
-import { dirtyClosedWeekForJournalDate, generateCurrentWeeklyReviewSnapshot } from '../reviews/weeklyReviewSnapshot';
+
+const clock = createReviewClock({ timezone: env.APP_TIME_ZONE });
 
 function dateValue(value: unknown): string {
   if (value instanceof Date) {
@@ -49,14 +53,18 @@ export function chatgptConnectionDisplayState(input: {
 
 async function journalStats(userId: number) {
   const [rows] = await pool.query(
-    `SELECT COUNT(*) AS journal_count, MIN(journal_date) AS earliest, MAX(journal_date) AS latest
+    `SELECT COUNT(*) AS journal_count, MIN(journal_date) AS earliest, MAX(journal_date) AS latest,
+       (SELECT composition_mode FROM chatgpt_daily_journals
+        WHERE user_id = ? AND source_type = 'chatgpt-local-sync' AND status IN ('ready', 'final')
+        ORDER BY generated_at DESC, journal_date DESC LIMIT 1) AS last_method
      FROM chatgpt_daily_journals
      WHERE user_id = ? AND source_type = 'chatgpt-local-sync' AND status IN ('ready', 'final')
        AND journal_date >= ?`,
-    [userId, DEFAULT_HISTORICAL_START_DATE],
+    [userId, userId, DEFAULT_HISTORICAL_START_DATE],
   );
-  const row = Array.isArray(rows) ? rows[0] as { journal_count?: number; earliest?: unknown; latest?: unknown } : null;
+  const row = Array.isArray(rows) ? rows[0] as { last_method?: ChatgptActivityConnectionView['lastActivityMethod']; journal_count?: number; earliest?: unknown; latest?: unknown } : null;
   return {
+    lastActivityMethod: row?.last_method ?? 'unknown' as const,
     journalCount: Number(row?.journal_count ?? 0),
     earliestJournalDate: row?.earliest ? dateValue(row.earliest) : null,
     latestJournalDate: row?.latest ? dateValue(row.latest) : null,
@@ -66,6 +74,7 @@ async function journalStats(userId: number) {
 async function upsertConnection(
   userId: number,
   input: {
+    syncState?: 'processing' | 'complete' | 'partial';
     checked: number;
     changed: number;
     skipped: number;
@@ -77,17 +86,29 @@ async function upsertConnection(
   const processed = input.processed ?? input.changed;
   await pool.query(
     `INSERT INTO chatgpt_activity_connections
-      (user_id, source_type, connection_status, last_synced_at, checked_count, changed_count, skipped_count)
-     VALUES (?, 'chatgpt-local-sync', 'connected', CURRENT_TIMESTAMP, ?, ?, ?)
-     ON DUPLICATE KEY UPDATE connection_status = 'connected', last_synced_at = CURRENT_TIMESTAMP,
+      (user_id, source_type, connection_status, last_synced_at, checked_count, changed_count, skipped_count, sync_state)
+     VALUES (?, 'chatgpt-local-sync', 'connected', IF(? = 'processing', NULL, CURRENT_TIMESTAMP(3)), ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE connection_status = 'connected', sync_state = VALUES(sync_state),
+       last_synced_at = COALESCE(VALUES(last_synced_at), last_synced_at),
        checked_count = VALUES(checked_count), changed_count = VALUES(changed_count), skipped_count = VALUES(skipped_count)`,
-    [userId, input.checked, processed, input.skipped],
+    [userId, input.syncState ?? null, input.checked, processed, input.skipped, input.syncState ?? null],
   );
 }
 
 export async function reportChatgptActivityProgress(user: AuthenticatedUser, payload: unknown) {
   const input = chatgptActivityProgressSchema.parse(payload);
-  await upsertConnection(user.id, input);
+  if ('checked' in input) {
+    await upsertConnection(user.id, input);
+  } else {
+    // A failed scan is not a successful scan of zero conversations.
+    const status = input.syncState === 'paused' ? 'paused' : 'unavailable';
+    await pool.query(
+      `INSERT INTO chatgpt_activity_connections (user_id, source_type, connection_status, sync_state)
+       VALUES (?, 'chatgpt-local-sync', ?, ?)
+       ON DUPLICATE KEY UPDATE connection_status = VALUES(connection_status), sync_state = VALUES(sync_state)`,
+      [user.id, status, input.syncState],
+    );
+  }
   return getChatgptActivityConnection(user);
 }
 
@@ -99,13 +120,16 @@ interface SemanticFactPayload {
   sourceConversationId?: string;
 }
 
-function parseCompactPayload(value: unknown): { dailySemanticFacts?: SemanticFactPayload[] } {
-  if (!value) return {};
-  if (typeof value === 'string') {
-    try { return JSON.parse(value) as { dailySemanticFacts?: SemanticFactPayload[] }; } catch { return {}; }
+function parseCompactPayload(value: unknown): { dailySemanticFacts: SemanticFactPayload[] } {
+  let parsed = value;
+  if (typeof parsed === 'string') {
+    try { parsed = JSON.parse(parsed); } catch { return { dailySemanticFacts: [] }; }
   }
-  if (typeof value === 'object') return value as { dailySemanticFacts?: SemanticFactPayload[] };
-  return {};
+  const items = (parsed as { dailySemanticFacts?: unknown } | null)?.dailySemanticFacts;
+  const dailySemanticFacts = Array.isArray(items) ? items.filter(item =>
+    typeof item?.summary === 'string' && typeof item?.topic === 'string'
+    && (!item.dateKey || dateKeySchema.safeParse(item.dateKey).success)) : [];
+  return { dailySemanticFacts };
 }
 
 function outputStateFor(status: SemanticFactPayload['status']): string {
@@ -134,7 +158,7 @@ function semanticFactsFromPayloads(rows: unknown[], date: string): ChatgptJourna
       && (!item.dateKey || item.dateKey === date)
     ));
     semantic.forEach((item, index) => {
-      const key = item.summary.replace(/\s+/g, '').slice(0, 48);
+      const key = String(item.summary).replace(/\s+/g, '').slice(0, 48);
       if (!key || seen.has(key)) return;
       seen.add(key);
       facts.push({
@@ -162,17 +186,14 @@ function semanticDatesFromPayloads(rows: unknown[]): string[] {
   return [...dates].sort();
 }
 
-async function chatgptSourcePayloads(userId: number) {
+async function chatgptSourcePayloads(userId: number, date?: string) {
   const [rows] = await pool.query(
-    `SELECT id, compact_payload FROM activity_sources
-     WHERE user_id = ? AND source_type = 'chatgpt-local-sync' AND status = 'active'`,
-    [userId],
+    `SELECT s.id, s.compact_payload FROM activity_sources s
+     ${date ? 'JOIN activity_source_dates d ON d.user_id = s.user_id AND d.source_id = s.id AND d.date_key = ?' : ''}
+     WHERE s.user_id = ? AND s.source_type = 'chatgpt-local-sync' AND s.status = 'active' ORDER BY s.id`,
+    date ? [date, userId] : [userId],
   );
   return Array.isArray(rows) ? rows : [];
-}
-
-async function factsForDate(userId: number, date: string): Promise<ChatgptJournalFact[]> {
-  return semanticFactsFromPayloads(await chatgptSourcePayloads(userId), date);
 }
 
 async function composeMarkdown(userId: number, date: string, facts: ChatgptJournalFact[], tryModel: boolean) {
@@ -203,49 +224,71 @@ async function persistDailyJournal(
   date: string,
   options: { status: 'ready' | 'final'; presentationOnly: boolean; tryModel: boolean },
 ) {
-  const facts = await factsForDate(user.id, date);
+  type Revision = { revision: string; needs_journal: number };
+  const revisionSql = 'SELECT revision, needs_journal FROM activity_recompute_queue WHERE user_id = ? AND date_key = ?';
+  const [rows] = await pool.query(revisionSql, [user.id, date]);
+  const before = (rows as Revision[])[0];
+  if (before && !before.needs_journal && !options.presentationOnly) {
+    if (options.status === 'final') {
+      await pool.query(`UPDATE chatgpt_daily_journals SET status = 'final'
+        WHERE user_id = ? AND journal_date = ? AND source_type = 'chatgpt-local-sync' AND status = 'ready'`, [user.id, date]);
+    }
+    return null;
+  }
+  const facts = semanticFactsFromPayloads(await chatgptSourcePayloads(user.id, date), date);
   const journal = renderChatgptDailyJournal(date, facts);
-  if (!journal.summaryMarkdown) {
-    await pool.query(
-      'DELETE FROM chatgpt_daily_journals WHERE user_id = ? AND journal_date = ? AND source_type = ?',
-      [user.id, date, 'chatgpt-local-sync'],
-    );
-    return null;
-  }
-  const composed = await composeMarkdown(user.id, date, facts, options.tryModel);
-  if (!composed.text) {
-    await pool.query(
-      'DELETE FROM chatgpt_daily_journals WHERE user_id = ? AND journal_date = ? AND source_type = ?',
-      [user.id, date, 'chatgpt-local-sync'],
-    );
-    return null;
-  }
-  await pool.query(
-    `INSERT INTO chatgpt_daily_journals
-      (user_id, journal_date, source_type, status, summary_markdown, activity_count, conversation_count, source_version, generated_at)
-     VALUES (?, ?, 'chatgpt-local-sync', ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-     ON DUPLICATE KEY UPDATE status = VALUES(status), summary_markdown = VALUES(summary_markdown),
-       activity_count = VALUES(activity_count), conversation_count = VALUES(conversation_count),
-       source_version = VALUES(source_version), generated_at = CURRENT_TIMESTAMP`,
-    [user.id, date, options.status, composed.text, journal.activityCount, journal.conversationCount, DAILY_JOURNAL_SOURCE_VERSION],
-  );
-  if (!options.presentationOnly) {
-    await dirtyClosedWeekForJournalDate(user.id, date);
-  }
-  return {
-    date,
-    status: options.status,
-    activityCount: journal.activityCount,
-    conversationCount: journal.conversationCount,
-    compositionMode: composed.compositionMode,
-    providerCalled: composed.providerCalled,
-    fallbackReason: composed.fallbackReason,
-  };
+  const composed = journal.summaryMarkdown ? await composeMarkdown(user.id, date, facts, options.tryModel) : null;
+  return withTransaction(async db => {
+    const [locked] = await db.query(revisionSql + ' FOR UPDATE', [user.id, date]);
+    const after = (locked as Revision[])[0];
+    if (before?.revision !== after?.revision || before?.needs_journal !== after?.needs_journal) return null;
+    if (composed?.text) {
+      const method = composed.compositionMode === 'model' ? 'model'
+        : composed.providerCalled ? 'model_fallback' : 'deterministic_local';
+      await db.query(
+        `INSERT INTO chatgpt_daily_journals
+          (user_id, journal_date, source_type, status, summary_markdown, activity_count, conversation_count,
+           source_version, generated_at, composition_mode)
+         VALUES (?, ?, 'chatgpt-local-sync', ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
+         ON DUPLICATE KEY UPDATE status = VALUES(status), summary_markdown = VALUES(summary_markdown),
+           activity_count = VALUES(activity_count), conversation_count = VALUES(conversation_count),
+           source_version = VALUES(source_version), generated_at = CURRENT_TIMESTAMP, composition_mode = VALUES(composition_mode)`,
+        [user.id, date, options.status, composed.text, journal.activityCount, journal.conversationCount,
+          DAILY_JOURNAL_SOURCE_VERSION, method],
+      );
+    } else {
+      await db.query('DELETE FROM chatgpt_daily_journals WHERE user_id = ? AND journal_date = ? AND source_type = ?',
+        [user.id, date, 'chatgpt-local-sync']);
+    }
+    if (!options.presentationOnly || before?.needs_journal) {
+      await invalidateReviewDates(db, user.id, [date]);
+      // A late first journal may introduce a historical week with no snapshot.
+      // Queue that window in the same transaction instead of generating today's review.
+      const today = clock.currentDateKey();
+      if (composed?.text && date < today) {
+        const close = shiftDateKey(normalizeWeekStart(date), 7);
+        const window = reviewWindowFor(close < today ? close : today);
+        await db.query(`INSERT INTO weekly_review_snapshots
+          (user_id, review_as_of_date, window_start_date, window_end_date, status, error_message)
+          VALUES (?, ?, ?, ?, 'pending', 'source_changed')
+          ON DUPLICATE KEY UPDATE review_as_of_date = VALUES(review_as_of_date)`,
+        [user.id, window.reviewAsOfDate, window.windowStartDate, window.windowEndDate]);
+      }
+    }
+    if (before?.needs_journal) {
+      await db.query('UPDATE activity_recompute_queue SET needs_journal = 0 WHERE user_id = ? AND date_key = ? AND revision = ?',
+        [user.id, date, before.revision]);
+    }
+    return composed?.text ? {
+      date, status: options.status, activityCount: journal.activityCount, conversationCount: journal.conversationCount,
+      compositionMode: composed.compositionMode, providerCalled: composed.providerCalled, fallbackReason: composed.fallbackReason,
+    } : null;
+  });
 }
 
 export async function recomposeHistoricalDailyJournals(user: AuthenticatedUser, options?: { tryModel?: boolean }) {
   const [dateRows] = await pool.query(
-    `SELECT DISTINCT f.date_key FROM activity_facts f
+    `SELECT DISTINCT f.date_key FROM activity_source_dates f
      INNER JOIN activity_sources s ON s.id = f.source_id
      WHERE f.user_id = ? AND s.user_id = ? AND s.source_type = 'chatgpt-local-sync' AND s.status = 'active'
        AND f.date_key >= ?
@@ -273,7 +316,7 @@ export async function recomposeHistoricalDailyJournals(user: AuthenticatedUser, 
     if (date < DEFAULT_HISTORICAL_START_DATE) continue;
     try {
       const written = await persistDailyJournal(user, date, {
-        status: date < new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date()) ? 'final' : 'ready',
+        status: date < clock.currentDateKey() ? 'final' : 'ready',
         presentationOnly: true,
         tryModel: options?.tryModel !== false,
       });
@@ -304,12 +347,39 @@ export async function recomposeStaleChatgptDailyJournals(user: AuthenticatedUser
   return { updated: result.upgraded };
 }
 
+async function pendingJournalDates(userId: number) {
+  const [rows] = await pool.query(
+    'SELECT date_key FROM activity_recompute_queue WHERE user_id = ? AND needs_journal = 1 ORDER BY date_key',
+    [userId],
+  );
+  return (rows as Array<{ date_key: string }>).map(row => dateValue(row.date_key));
+}
+
+// Recovery must not update the connection timestamp or report a desktop sync.
+export async function refreshExcludedDay(user: AuthenticatedUser, date: string) {
+  if (date < DEFAULT_HISTORICAL_START_DATE) return;
+  await persistDailyJournal(user, date, {
+    status: date < clock.currentDateKey() ? 'final' : 'ready', presentationOnly: false, tryModel: false,
+  });
+}
+
+export async function recoverPendingJournals(user: AuthenticatedUser) {
+  const dates = await pendingJournalDates(user.id);
+  const today = clock.currentDateKey();
+  for (const date of dates) {
+    await persistDailyJournal(user, date, {
+      status: date < today ? 'final' : 'ready', presentationOnly: false, tryModel: dates.length <= 7,
+    });
+  }
+}
+
 export async function reconcileChatgptActivity(user: AuthenticatedUser, payload: unknown) {
   const input = chatgptActivityReconcileSchema.parse(payload);
   const dates = new Set(input.affectedDates.filter((date) => date >= DEFAULT_HISTORICAL_START_DATE));
+  for (const date of await pendingJournalDates(user.id)) dates.add(date);
   if (input.historicalBootstrap) {
     const [historicalRows] = await pool.query(
-      `SELECT DISTINCT f.date_key FROM activity_facts f
+      `SELECT DISTINCT f.date_key FROM activity_source_dates f
        INNER JOIN activity_sources s ON s.id = f.source_id
        WHERE f.user_id = ? AND s.user_id = ? AND s.source_type = 'chatgpt-local-sync' AND s.status = 'active'
          AND f.date_key >= ?
@@ -332,9 +402,6 @@ export async function reconcileChatgptActivity(user: AuthenticatedUser, payload:
   }
 
   await upsertConnection(user.id, input);
-  if (!input.presentationOnly) {
-    await generateCurrentWeeklyReviewSnapshot(user).catch(() => undefined);
-  }
   return { journals };
 }
 
@@ -345,7 +412,7 @@ export async function listChatgptDailyJournals(user: AuthenticatedUser, rawFrom:
   const [rows] = await pool.query(
     `SELECT journal_date, summary_markdown, activity_count, conversation_count, status, generated_at, updated_at
      FROM chatgpt_daily_journals
-     WHERE user_id = ? AND source_type = 'chatgpt-local-sync' AND journal_date BETWEEN ? AND ?
+     WHERE user_id = ? AND source_type = 'chatgpt-local-sync' AND journal_date BETWEEN ? AND ? AND status IN ('ready', 'final')
      ORDER BY journal_date DESC`,
     [user.id, from, to],
   );
@@ -362,7 +429,7 @@ export async function listChatgptDailyJournals(user: AuthenticatedUser, rawFrom:
 
 export async function getChatgptActivityConnection(user: AuthenticatedUser): Promise<ChatgptActivityConnectionView> {
   const [rows] = await pool.query(
-    `SELECT connection_status, last_synced_at, checked_count, changed_count, skipped_count
+    `SELECT connection_status, last_synced_at, checked_count, changed_count, skipped_count, sync_state, updated_at
      FROM chatgpt_activity_connections WHERE user_id = ? AND source_type = 'chatgpt-local-sync' LIMIT 1`,
     [user.id],
   );
@@ -373,6 +440,7 @@ export async function getChatgptActivityConnection(user: AuthenticatedUser): Pro
       status: 'not_connected',
       viaDesktop: false,
       lastSyncedAt: null,
+      lastActivityMethod: stats.lastActivityMethod,
       journalCount: stats.journalCount,
       earliestJournalDate: stats.earliestJournalDate,
       latestJournalDate: stats.latestJournalDate,
@@ -382,25 +450,32 @@ export async function getChatgptActivityConnection(user: AuthenticatedUser): Pro
       }),
     };
   }
-  const status = 'connected' as const;
+  let syncState = syncStateSchema.safeParse(row.sync_state).data;
+  if (!syncState && ['paused', 'unavailable'].includes(row.connection_status)) syncState = row.connection_status;
+  if (syncState === 'processing' && Date.now() - new Date(row.updated_at).getTime() > 10 * 60_000) {
+    syncState = 'partial';
+  }
+  const status = syncState === 'disabled' ? 'not_connected' : 'connected';
   const checked = Number(row.checked_count);
   const changed = Number(row.changed_count);
   const lastSyncedAt = row.last_synced_at ? new Date(row.last_synced_at).toISOString() : null;
   return {
     status,
-    viaDesktop: true,
+    syncState,
+    viaDesktop: status === 'connected',
     lastSyncedAt,
     checked,
     changed,
     skipped: Number(row.skipped_count),
     processed: changed,
+    lastActivityMethod: stats.lastActivityMethod,
     journalCount: stats.journalCount,
     earliestJournalDate: stats.earliestJournalDate,
     latestJournalDate: stats.latestJournalDate,
     historicalStartDate: DEFAULT_HISTORICAL_START_DATE,
     displayState: chatgptConnectionDisplayState({
       status,
-      viaDesktop: true,
+      viaDesktop: status === 'connected',
       journalCount: stats.journalCount,
       checked,
       processed: changed,

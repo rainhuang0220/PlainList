@@ -135,3 +135,20 @@ describe('current weekly review response', () => {
     expect(result.notice).toBeUndefined();
   });
 });
+
+it('recovers the exact old lease and never generates the current window instead', async () => {
+  const { recoverExpiredWeeklyReviewSnapshots } = await import('./weeklyReviewSnapshot');
+  const asOf = '2026-08-31';
+  query.mockReset().mockImplementation(async (sql: string) => {
+    if (/FROM weekly_review_snapshots s/.test(sql)) return [[{ id: user.id, username: user.username, is_admin: false, review_as_of_date: asOf }]];
+    if (sql.includes('source_count')) return [[{ source_count: 1 }]];
+    if (sql.includes('FROM weekly_review_snapshots WHERE')) return [[{ ...row('generating'), review_as_of_date: asOf }]];
+    return [{ affectedRows: 0 }];
+  });
+  await recoverExpiredWeeklyReviewSnapshots();
+  const recovery = query.mock.calls.find(([sql]) => sql.includes('FROM weekly_review_snapshots s'));
+  expect(recovery?.[0]).toContain('s.review_as_of_date');
+  const claims = query.mock.calls.filter(([sql]) => sql.includes('attempt_count = attempt_count + 1'));
+  expect(claims).toHaveLength(1);
+  expect(claims[0][1].slice(-2)).toEqual([user.id, asOf]);
+});

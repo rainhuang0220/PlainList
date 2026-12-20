@@ -1,19 +1,20 @@
 <template>
   <section class="tracker-section">
     <div class="s3-nav">
-      <button class="s3-btn" @click="prevMonth">&#8249;</button>
+      <button class="s3-btn" :aria-label="t('tracker.prev_month', '上个月')" @click="prevMonth">&#8249;</button>
       <span class="s3-month-label">{{ monthLabel }}</span>
-      <button class="s3-btn" @click="nextMonth">&#8250;</button>
+      <button class="s3-btn" :aria-label="t('tracker.next_month', '下个月')" @click="nextMonth">&#8250;</button>
       <button class="s3-btn s3-today-btn" @click="goToday">{{ t('tracker.today', 'Today') }}</button>
     </div>
-    <div class="tracker-task-date-hint">{{ t('tracker.task_date_hint', '点击表头日期查看其他天的任务') }}</div>
+    <div v-if="!compact" class="tracker-task-date-hint">{{ t('tracker.task_date_hint', '点击表头日期查看其他天的任务') }}</div>
 
+    <p v-if="checkError" role="alert">{{ checkError }}</p>
     <div v-if="!plans.plans.length" class="empty-state">
       <div class="empty-state-text">{{ t('tracker.empty', 'Add plans in the Day section to start tracking') }}</div>
     </div>
 
     <template v-else>
-      <div class="tracker-table-wrap tracker-desktop">
+      <div v-if="!compact" class="tracker-table-wrap tracker-desktop">
         <table class="tracker-table">
           <thead>
             <tr class="tr-week">
@@ -36,18 +37,19 @@
                   :class="[
                     cell && dateKey(cell.year, cell.month, cell.day) === tKey ? 'th-today-day' : '',
                     cell && isSelectedTaskDate(cell) ? 'th-selected-day' : '',
-                    cell && !isFuture(cell) ? 'th-selectable-day' : '',
+                    cell ? 'th-selectable-day' : '',
                   ]"
-                  @click="cell && selectTaskDate(cell)"
+                  scope="col"
                 >
-                  <span class="col-day-wd">{{ weekDayHeaders[wd] }}</span>
-                  <template v-if="cell">
-                    <br />
-                    <span
-                      class="col-day-num"
-                      :style="{ color: dateKey(cell.year, cell.month, cell.day) === tKey ? 'var(--dark)' : 'var(--muted)', fontSize: '8px' }"
-                    >{{ cell.day }}</span>
-                  </template>
+                  <button v-if="cell" class="tracker-heading" type="button"
+                          :aria-label="dateKey(cell.year, cell.month, cell.day)"
+                          :aria-current="dateKey(cell.year, cell.month, cell.day) === tKey ? 'date' : undefined"
+                          :aria-pressed="isSelectedTaskDate(cell)"
+                          @click="selectTaskDate(cell)">
+                    <span class="col-day-wd">{{ weekDayHeaders[wd] }}</span>
+                    <span class="col-day-num">{{ cell.day }}</span>
+                  </button>
+                  <span v-else aria-hidden="true">{{ weekDayHeaders[wd] }}</span>
                 </th>
               </template>
               <th class="th-pct col-pct">{{ t('tracker.done_col', 'Done') }}</th>
@@ -62,82 +64,80 @@
                 <td class="td-group-empty" :colspan="1 + weeks.length * 7 + 1">{{ group.emptyLabel }}</td>
               </tr>
               <tr v-for="plan in group.items" :key="plan.rowKey" class="tr-habit-row">
-                  <td class="td-name col-name">
-                    <div class="td-name-inner">
-                      <div :class="['td-type-dot', plan.type]"></div>
-                      <div class="td-plan-name" :title="plan.name">{{ plan.name }}</div>
-                    </div>
+                <td class="td-name col-name">
+                  <div class="td-name-inner">
+                    <div :class="['td-type-dot', plan.type]"></div>
+                    <div class="td-plan-name" :title="plan.name">{{ plan.name }}</div>
+                  </div>
+                </td>
+                <template v-for="(wk, wi) in weeks" :key="'row' + plan.rowKey + 'wk' + wi">
+                  <td
+                    v-for="(cell, wd) in wk"
+                    :key="'row' + plan.rowKey + 'd' + wi + '-' + wd"
+                    class="td-check col-day"
+                    :class="[
+                      wd === 6 && wi !== weeks.length - 1 ? 'tc-week-sep' : '',
+                      !cell ? 'tc-empty' : '',
+                      cell && isFuture(cell) ? 'tc-future-col' : '',
+                      cell && dateKey(cell.year, cell.month, cell.day) === tKey ? 'tc-today-col' : '',
+                      cell && isSelectedTaskDate(cell) ? 'tc-selected-col' : '',
+                    ]"
+                  >
+                    <span v-if="!cell" class="chk-box chk-empty"></span>
+                    <span v-else-if="!cellPlanId(plan, cell)" class="chk-box chk-na"></span>
+                    <span v-else-if="isFuture(cell)" class="chk-box chk-future"></span>
+                    <button
+                      v-else
+                      type="button"
+                      :aria-pressed="isCellChecked(plan, cell)"
+                      :aria-label="plan.name + ' ' + dateKey(cell.year, cell.month, cell.day)"
+                      class="chk-box"
+                      :class="isCellChecked(plan, cell) ? 'chk-done' : ''"
+                      @click.stop="toggleCell(plan, cell)"
+                    ></button>
                   </td>
-                  <template v-for="(wk, wi) in weeks" :key="'row' + plan.rowKey + 'wk' + wi">
-                    <td
-                      v-for="(cell, wd) in wk"
-                      :key="'row' + plan.rowKey + 'd' + wi + '-' + wd"
-                      class="td-check col-day"
-                      :class="[
-                        wd === 6 && wi !== weeks.length - 1 ? 'tc-week-sep' : '',
-                        !cell ? 'tc-empty' : '',
-                        cell && isFuture(cell) ? 'tc-future-col' : '',
-                        cell && dateKey(cell.year, cell.month, cell.day) === tKey ? 'tc-today-col' : '',
-                        cell && isSelectedTaskDate(cell) ? 'tc-selected-col' : '',
-                      ]"
-                    >
-                      <span v-if="!cell" class="chk-box chk-empty"></span>
-                      <span v-else-if="!cellPlanId(plan, cell)" class="chk-box chk-na"></span>
-                      <span v-else-if="isFuture(cell)" class="chk-box chk-future"></span>
-                      <span
-                        v-else
-                        class="chk-box"
-                        :class="isCellChecked(plan, cell) ? 'chk-done' : ''"
-                        @click.stop="toggleCell(plan, cell)"
-                      ></span>
-                    </td>
-                  </template>
-                  <td class="td-pct col-pct">{{ planPct(plan) }}</td>
-                </tr>
+                </template>
+                <td class="td-pct col-pct">{{ planPct(plan) }}</td>
+              </tr>
             </template>
           </tbody>
         </table>
       </div>
 
-      <div class="tracker-mobile">
-        <div class="tracker-mobile-weekdays">
-          <span v-for="weekday in weekDayHeaders" :key="weekday" class="tracker-mobile-weekday">{{ weekday }}</span>
+      <div v-else class="tracker-by-day">
+        <div ref="picker" class="tracker-day-picker" role="group" :aria-label="monthLabel">
+          <button
+            v-for="(key, index) in monthKeys" :key="key"
+            type="button" :data-date="key"
+            :aria-label="key" :aria-current="key === tKey ? 'date' : undefined"
+            :aria-pressed="key === selectedTaskDateKey"
+            @click="selectedTaskDateKey = key"
+          >
+            <span>{{ weekDayHeaders[(firstWeekday + index) % 7] }}</span>
+            <strong>{{ index + 1 }}</strong>
+          </button>
         </div>
-
-        <template v-for="group in groups" :key="`mobile-${group.label}`">
-          <div class="tracker-mobile-group">
-            <div class="tracker-mobile-group-label">{{ group.label }}</div>
-
-            <div v-if="!group.items.length && group.emptyLabel" class="tracker-mobile-group-empty">
-              {{ group.emptyLabel }}
-            </div>
-
-            <div v-else class="tracker-mobile-card-list">
-              <div v-for="plan in group.items" :key="`mobile-${plan.rowKey}`" class="tracker-mobile-card">
-                <div class="tracker-mobile-card-head">
-                  <div class="tracker-mobile-card-copy">
-                    <span :class="['td-type-dot', plan.type]"></span>
-                    <span class="tracker-mobile-card-name" :title="plan.name">{{ plan.name }}</span>
-                  </div>
-                  <span class="tracker-mobile-card-pct">{{ planPct(plan) }}</span>
-                </div>
-
-                <div class="tracker-mobile-grid">
-                  <template v-for="(wk, wi) in weeks" :key="`mobile-grid-${plan.rowKey}-${wi}`">
-                    <button
-                      v-for="(cell, wd) in wk"
-                      :key="`mobile-cell-${plan.rowKey}-${wi}-${wd}`"
-                      class="tracker-mobile-cell"
-                      :class="mobileCellClasses(plan, cell)"
-                      :disabled="!cell || isFuture(cell) || !cellPlanId(plan, cell)"
-                      @click.stop="onMobileCellClick(plan, cell)"
-                    ></button>
-                  </template>
-                </div>
-              </div>
-            </div>
+        <div class="tracker-day-summary" aria-live="polite">
+          <strong>{{ formatTaskDateLabel(selectedTaskDateKey) }}</strong>
+          <span>{{ selectedTaskDateKey > tKey ? t('calendar.upcoming', '即将到来') : t('tracker.done_col', '完成') }}</span>
+        </div>
+        <section v-for="group in dayGroups" :key="group.label" class="tracker-day-group">
+          <h3>{{ group.label }}</h3>
+          <p v-if="!group.items.length">{{ group.emptyLabel }}</p>
+          <div v-for="plan in group.items" :key="plan.rowKey" class="tracker-day-row">
+            <span class="tracker-day-name">
+              {{ plan.name }}
+              <small>{{ plan.time }} · {{ monthLabel }} {{ planPct(plan) }}</small>
+            </span>
+            <button
+              class="tracker-day-check" type="button"
+              :aria-label="plan.name + ' ' + selectedTaskDateKey"
+              :aria-pressed="isCellChecked(plan, selectedCell)"
+              :disabled="isFuture(selectedCell)"
+              @click="toggleCell(plan, selectedCell)"
+            ><span aria-hidden="true" class="chk-box" :class="{ 'chk-done': isCellChecked(plan, selectedCell), 'chk-future': isFuture(selectedCell) }"></span></button>
           </div>
-        </template>
+        </section>
       </div>
 
       <div class="tracker-summary">
@@ -148,78 +148,67 @@
       </div>
 
       <DurationHoursPanel
+        v-if="durationFrom <= durationTo"
         scope="month"
         :scope-key="durationScopeKey"
         :from="durationFrom"
         :to="durationTo"
       />
-      <HabitCheckCountsPanel :from="durationFrom" :to="durationTo" />
     </template>
   </section>
 </template>
 
 <script setup>
+import { reportLoadError } from '@/shared/api/backgroundLoad'
 import { computed, onMounted, ref, watch } from 'vue'
-import { dedupeHabitPlans, getMonthRange, normalizePlanName } from '@plainlist/shared'
+import { getMonthRange, isPlanVisibleOnDate, parseDateKey, periodProgress } from '@plainlist/shared'
+import { useCompactLayout } from '@/shared/ui/useCompactLayout'
+import { useTodayKey } from '@/shared/clock/useTodayKey'
 import DurationHoursPanel from '@/components/stats/DurationHoursPanel.vue'
-import HabitCheckCountsPanel from '@/components/stats/HabitCheckCountsPanel.vue'
 import { monthScopeKey } from '@/features/duration-stats/scopeKeys'
 import { usePlansStore } from '@/features/plans/model/usePlansStore'
 import { useChecksStore } from '@/features/checks/model/useChecksStore'
 import { useI18nStore } from '@/shared/i18n/useI18nStore'
 
+const compact = useCompactLayout()
+const picker = ref(null)
 const plans = usePlansStore()
 const checks = useChecksStore()
 const i18n = useI18nStore()
 function t(key, fallback, params) { return i18n.t(key, fallback, params) }
 
-const now = new Date()
+const tKey = useTodayKey()
+const now = parseDateKey(tKey.value)
+const checkError = ref('')
 const trackerYear = ref(now.getFullYear())
 const trackerMonth = ref(now.getMonth())
-const selectedTaskDateKey = ref(todayKey())
+const selectedTaskDateKey = ref(tKey.value)
 
 const durationRange = computed(() => getMonthRange(trackerYear.value, trackerMonth.value))
 const durationFrom = computed(() => durationRange.value.from)
-const durationTo = computed(() => durationRange.value.to)
+const durationTo = computed(() => durationRange.value.to < tKey.value ? durationRange.value.to : tKey.value)
 const durationScopeKey = computed(() => monthScopeKey(trackerYear.value, trackerMonth.value))
 
 const MONTHS_DEFAULT = ['January','February','March','April','May','June','July','August','September','October','November','December']
 const MONTHS_SHORT_DEFAULT = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
 const WDAYS_M_DEFAULT = ['Mo','Tu','We','Th','Fr','Sa','Su']
 
-function todayKey() {
-  const d = new Date()
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-}
-
 function dateKey(year, month, day) {
   return `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`
 }
 
 function isFuture(cell) {
-  const cellDate = new Date(cell.year, cell.month, cell.day)
-  const todayDate = new Date()
-  todayDate.setHours(0, 0, 0, 0)
-  return cellDate > todayDate
+  return dateKey(cell.year, cell.month, cell.day) > tKey.value
 }
 
 function defaultTaskDateForMonth(year, month) {
-  const today = todayKey()
-  const prefix = `${year}-${String(month + 1).padStart(2, '0')}-`
-  if (today.startsWith(prefix)) return today
-
-  const daysInMonth = new Date(year, month + 1, 0).getDate()
-  const todayDate = new Date()
-  todayDate.setHours(0, 0, 0, 0)
-  for (let day = daysInMonth; day >= 1; day -= 1) {
-    const date = new Date(year, month, day)
-    if (date <= todayDate) return dateKey(year, month, day)
-  }
-  return dateKey(year, month, 1)
+  const { from, to } = getMonthRange(year, month)
+  if (tKey.value < from) return from
+  return tKey.value > to ? to : tKey.value
 }
 
 function formatTaskDateLabel(dateKeyValue) {
-  const [year, month, day] = dateKeyValue.split('-').map(Number)
+  const [, month, day] = dateKeyValue.split('-').map(Number)
   if (i18n.locale === 'zh-CN') {
     return `${month}月${day}日`
   }
@@ -227,7 +216,7 @@ function formatTaskDateLabel(dateKeyValue) {
 }
 
 function selectTaskDate(cell) {
-  if (!cell || isFuture(cell)) return
+  if (!cell) return
   selectedTaskDateKey.value = dateKey(cell.year, cell.month, cell.day)
 }
 
@@ -258,7 +247,6 @@ const monthNames = computed(() => i18n.L('MONTHS', MONTHS_DEFAULT))
 const monthNamesShort = computed(() => i18n.L('MONTHS_S', MONTHS_SHORT_DEFAULT))
 const weekDayHeaders = computed(() => i18n.L('WDAYS_M', WDAYS_M_DEFAULT))
 
-const tKey = computed(() => todayKey())
 const weeks = computed(() => getMonthWeeks(trackerYear.value, trackerMonth.value))
 
 const monthLabel = computed(() => (
@@ -278,23 +266,20 @@ const shortMonthLabel = computed(() => (
  * Todos are shown for the selected day only (default today); click a date in
  * the header to view or check off tasks from another day.
  */
+const monthKeys = computed(() => weeks.value.flat()
+  .filter(Boolean)
+  .map(cell => dateKey(cell.year, cell.month, cell.day)))
+const monthProgress = computed(() => periodProgress(plans.plans, checks.checks, monthKeys.value, tKey.value))
+const planPercents = computed(() => new Map(monthProgress.value.scores.map(row => [row.plan.id, row.pct])))
+
 const groups = computed(() => {
-  const year = trackerYear.value
-  const month = trackerMonth.value
-
-  const habits = dedupeHabitPlans(plans.plans.filter((plan) => plan.type === 'habit'))
-    .map((plan) => ({ rowKey: `habit-${plan.id}`, id: plan.id, name: plan.name, type: 'habit', byDate: null }))
-
+  const habits = plans.plans
+    .filter(plan => plan.type === 'habit' && monthKeys.value.some(key => isPlanVisibleOnDate(plan, key)))
+    .map(plan => ({ ...plan, rowKey: 'habit-' + plan.id }))
   const selectedDate = selectedTaskDateKey.value
   const tasks = plans.plans
-    .filter((plan) => plan.type === 'todo' && plan.scheduledDate === selectedDate)
-    .map((plan) => ({
-      rowKey: `todo-${plan.id}`,
-      id: plan.id,
-      name: plan.name,
-      type: 'todo',
-      byDate: { [selectedDate]: plan.id },
-    }))
+    .filter(plan => plan.type === 'todo' && isPlanVisibleOnDate(plan, selectedDate))
+    .map(plan => ({ ...plan, rowKey: 'todo-' + plan.id }))
 
   return [
     { label: t('tracker.group.habits', 'Habits · daily recurring'), items: habits },
@@ -306,35 +291,10 @@ const groups = computed(() => {
   ]
 })
 
-/** All habit + todo rows in the month — used for summary stats only. */
-const allMonthRows = computed(() => {
-  const year = trackerYear.value
-  const month = trackerMonth.value
-  const monthPrefix = `${year}-${String(month + 1).padStart(2, '0')}-`
-
-  const habits = dedupeHabitPlans(plans.plans.filter((plan) => plan.type === 'habit'))
-    .map((plan) => ({ rowKey: `habit-${plan.id}`, id: plan.id, name: plan.name, type: 'habit', byDate: null }))
-
-  const todoRows = new Map()
-  for (const plan of plans.plans) {
-    if (plan.type !== 'todo' || !plan.scheduledDate?.startsWith(monthPrefix)) continue
-    const nameKey = normalizePlanName(plan.name)
-    let row = todoRows.get(nameKey)
-    if (!row) {
-      row = { rowKey: `todo-${nameKey}`, id: plan.id, name: plan.name, type: 'todo', byDate: {} }
-      todoRows.set(nameKey, row)
-    }
-    if (!row.byDate[plan.scheduledDate]) row.byDate[plan.scheduledDate] = plan.id
-  }
-
-  return [...habits, ...todoRows.values()]
-})
-
-/** Plan id backing this cell; null when a todo row has nothing scheduled that day. */
-function cellPlanId(row, cell) {
+function cellPlanId(plan, cell) {
   if (!cell) return null
-  if (!row.byDate) return row.id
-  return row.byDate[dateKey(cell.year, cell.month, cell.day)] ?? null
+  const day = dateKey(cell.year, cell.month, cell.day)
+  return isPlanVisibleOnDate(plan, day) ? plan.id : null
 }
 
 function isCellChecked(row, cell) {
@@ -342,10 +302,16 @@ function isCellChecked(row, cell) {
   return planId != null && checks.isChecked(planId, dateKey(cell.year, cell.month, cell.day))
 }
 
-function toggleCell(row, cell) {
+async function toggleCell(row, cell) {
   const planId = cellPlanId(row, cell)
-  if (planId == null) return
-  checks.toggle(planId, dateKey(cell.year, cell.month, cell.day))
+  if (planId == null || isFuture(cell)) return
+  const key = dateKey(cell.year, cell.month, cell.day)
+  checkError.value = ''
+  try {
+    await checks.toggle(planId, key)
+  } catch (error) {
+    if (error?.name !== 'AbortError') checkError.value = key + ' · ' + row.name + ' 打卡未保存，请重试。'
+  }
 }
 
 function weekHasToday(wk) {
@@ -353,96 +319,36 @@ function weekHasToday(wk) {
   return wk.some((cell) => cell && dateKey(cell.year, cell.month, cell.day) === key)
 }
 
-function daysElapsed() {
-  const todayDate = new Date()
-  const year = trackerYear.value
-  const month = trackerMonth.value
-  if (todayDate.getFullYear() === year && todayDate.getMonth() === month) return todayDate.getDate()
-  return new Date(year, month + 1, 0).getDate()
-}
-
 function planPct(row) {
-  const year = trackerYear.value
-  const month = trackerMonth.value
-  const elapsed = daysElapsed()
-
-  if (row.byDate) {
-    const todayStr = tKey.value
-    const dueDates = Object.keys(row.byDate).filter((date) => date <= todayStr)
-    if (!dueDates.length) return '—'
-    const done = dueDates.filter((date) => checks.isChecked(row.byDate[date], date)).length
-    return `${Math.round(done / dueDates.length * 100)}%`
-  }
-
-  let done = 0
-  for (let day = 1; day <= elapsed; day += 1) {
-    if (checks.isChecked(row.id, dateKey(year, month, day))) done += 1
-  }
-  return elapsed ? `${Math.round(done / elapsed * 100)}%` : '—'
+  const pct = planPercents.value.get(row.id)
+  return pct == null ? '—' : pct + '%'
 }
 
-function mobileCellClasses(row, cell) {
-  if (!cell) {
-    return ['empty']
-  }
+const selectedCell = computed(() => {
+  const date = parseDateKey(selectedTaskDateKey.value)
+  return { year: date.getFullYear(), month: date.getMonth(), day: date.getDate() }
+})
+const firstWeekday = computed(() => (parseDateKey(durationFrom.value).getDay() + 6) % 7)
+const dayGroups = computed(() => groups.value.map(group => ({
+  ...group,
+  items: group.items.filter(plan => cellPlanId(plan, selectedCell.value) != null),
+  emptyLabel: group.emptyLabel ?? t('tracker.habits_empty', '这一天没有习惯'),
+})))
 
-  const key = dateKey(cell.year, cell.month, cell.day)
-  const planId = cellPlanId(row, cell)
-  if (planId == null) {
-    return ['na', key === tKey.value ? 'today' : '']
-  }
-
-  return [
-    isFuture(cell) ? 'future' : '',
-    checks.isChecked(planId, key) ? 'done' : 'missed',
-    key === tKey.value ? 'today' : '',
-    isSelectedTaskDate(cell) ? 'selected' : '',
-  ]
+// Scroll this rail only. scrollIntoView would also move the dashboard on login.
+function centerDate() {
+  const rail = picker.value
+  const date = rail?.querySelector('[aria-pressed="true"]')
+  if (!date) return
+  rail.scrollLeft = date.offsetLeft + date.offsetWidth / 2 - rail.clientWidth / 2
 }
-
-function onMobileCellClick(row, cell) {
-  if (!cell || isFuture(cell)) {
-    return
-  }
-
-  toggleCell(row, cell)
-}
+watch([picker, selectedTaskDateKey], centerDate, { flush: 'post' })
 
 const summary = computed(() => {
-  const year = trackerYear.value
-  const month = trackerMonth.value
-  const elapsed = daysElapsed()
-  const rows = allMonthRows.value
-
-  let totalChecks = 0
-  let doneChecks = 0
-  let perfectDays = 0
-
-  for (let day = 1; day <= elapsed; day += 1) {
-    const key = dateKey(year, month, day)
-    let dayTotal = 0
-    let dayDone = 0
-    rows.forEach((row) => {
-      const planId = row.byDate ? row.byDate[key] : row.id
-      if (planId == null) return
-      dayTotal += 1
-      if (checks.isChecked(planId, key)) dayDone += 1
-    })
-    totalChecks += dayTotal
-    doneChecks += dayDone
-    if (dayTotal > 0 && dayDone === dayTotal) perfectDays += 1
-  }
-
-  let bestPlan = rows[0] || null
-  let bestPct = 0
-  rows.forEach((row) => {
-    const pctText = planPct(row)
-    const pct = pctText === '—' ? 0 : Number.parseInt(pctText, 10)
-    if (pct > bestPct) {
-      bestPct = pct
-      bestPlan = row
-    }
-  })
+  const { done: doneChecks, total: totalChecks, perfectDays, scores } = monthProgress.value
+  const best = scores.reduce((best, row) => !best || row.pct > best.pct ? row : best, null)
+  const bestPlan = best?.plan
+  const bestPct = best?.pct
 
   return [
     { val: totalChecks ? `${Math.round(doneChecks / totalChecks * 100)}%` : '—', lbl: t('year.summary.completion', 'Month Completion') },
@@ -474,23 +380,82 @@ function nextMonth() {
 }
 
 function goToday() {
-  const date = new Date()
+  const date = parseDateKey(tKey.value)
   trackerYear.value = date.getFullYear()
   trackerMonth.value = date.getMonth()
-  selectedTaskDateKey.value = todayKey()
+  selectedTaskDateKey.value = tKey.value
 }
 
 async function loadMonth() {
-  await checks.fetchMonth(trackerYear.value, trackerMonth.value + 1)
+  if (durationFrom.value > durationTo.value) return
+  await checks.fetchRange(durationFrom.value, durationTo.value).catch(reportLoadError)
 }
+
+watch(tKey, (next, previous) => {
+  const currentMonth = durationScopeKey.value
+  if (selectedTaskDateKey.value === previous) goToday()
+  if (next.startsWith(currentMonth)) void loadMonth()
+})
 
 watch([trackerYear, trackerMonth], () => {
   selectedTaskDateKey.value = defaultTaskDateForMonth(trackerYear.value, trackerMonth.value)
-  loadMonth()
+  checkError.value = ''
 })
 
-onMounted(async () => {
-  if (!plans.plans.length) await plans.fetch()
-  await loadMonth()
-})
+watch(durationScopeKey, loadMonth)
+onMounted(loadMonth)
 </script>
+
+<style scoped>
+.tracker-heading, .tracker-day-check {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  padding: 0;
+}
+.tracker-heading { gap: 3px; min-width: 24px; min-height: 30px; }
+.tracker-heading .col-day-num { font-size: 11px; }
+.tracker-by-day { min-width: 0; width: 100%; }
+.tracker-day-picker {
+  position: relative;
+  display: flex;
+  gap: 4px;
+  padding: 4px 0 8px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+.tracker-day-picker button {
+  flex: 1 0 46px;
+  min-height: 56px;
+  background: var(--surface);
+  color: var(--dark);
+  border: 1px solid var(--faint);
+  border-radius: 10px;
+  font-size: 12px;
+}
+.tracker-day-picker button strong { display: block; font-size: 16px; margin-top: 2px; }
+.tracker-day-picker [aria-current=date] { border-color: var(--dark); }
+.tracker-day-picker [aria-pressed=true] { background: var(--dark); color: var(--bg); }
+.tracker-day-summary, .tracker-day-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.tracker-day-summary { font-size: 13px; padding: 10px 6px 0 0; }
+.tracker-day-group h3, .tracker-day-group p { font-size: 13px; color: var(--mid); margin: 12px 0 6px; }
+.tracker-day-group { padding-bottom: 4px; }
+.tracker-day-row { border-bottom: 1px solid var(--faint); padding: 6px 0; }
+.tracker-day-name { font-size: 15px; overflow-wrap: anywhere; }
+.tracker-day-name small { display: block; color: var(--mid); font-size: 12px; margin-top: 4px; }
+.tracker-day-check { min-height: 48px; flex: 0 0 48px; }
+.tracker-day-check:disabled { cursor: default; }
+.tracker-day-check .chk-box { width: 23px; height: 23px; }
+.tracker-day-check .chk-box.chk-done::after { width: 5px; height: 10px; }
+@media (max-width: 760px), (pointer: coarse) {
+  .s3-nav button { min-width: 48px; min-height: 44px; font-size: 16px; }
+  .tsumm-lbl { overflow-wrap: anywhere; }
+}
+</style>

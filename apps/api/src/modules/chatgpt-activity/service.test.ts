@@ -1,7 +1,16 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const query = vi.fn();
-vi.mock('../../db/pool', () => ({ pool: { query: (...args: unknown[]) => query(...args) } }));
+const queueQuery = vi.fn();
+const invalidate = vi.fn();
+const runQuery = (sql: string, values: unknown[]) =>
+  sql.includes('activity_recompute_queue') ? queueQuery(sql, values)
+    : sql.includes('weekly_review_snapshots') || sql.includes('user_settings') ? invalidate(sql, values)
+    : query(sql, values);
+const tx = { query: runQuery, beginTransaction: vi.fn(), commit: vi.fn(), rollback: vi.fn(), release: vi.fn() };
+vi.mock('../../db/pool', () => ({ pool: {
+  query: (sql: string, values: unknown[]) => runQuery(sql, values), getConnection: async () => tx,
+} }));
 vi.mock('../reviews/weeklyReviewSnapshot', () => ({
   dirtyClosedWeekForJournalDate: vi.fn().mockResolvedValue(undefined),
   generateCurrentWeeklyReviewSnapshot: vi.fn().mockResolvedValue(null),
@@ -57,10 +66,61 @@ function sourceRow(input: {
 }
 
 describe('ChatGPT activity journal service', () => {
+  afterEach(() => vi.useRealTimers());
   beforeEach(() => {
     query.mockReset();
+    queueQuery.mockReset().mockResolvedValue([[]]);
+    vi.clearAllMocks();
     vi.mocked(dirtyClosedWeekForJournalDate).mockClear();
     vi.mocked(generateCurrentWeeklyReviewSnapshot).mockClear();
+  });
+
+  it('consumes a semantic-only fourth day after the client checkpointed and lost its response', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-21T12:00:00Z'));
+    const due = [[{ date_key: '2026-09-04', revision: 'old', needs_journal: 1 }]];
+    queueQuery.mockResolvedValueOnce(due).mockResolvedValueOnce(due).mockResolvedValueOnce(due);
+    query.mockResolvedValueOnce([[sourceRow({ id: 2, source_id: 11, date: '2026-09-04', summary: '完成了研究资料整理并核对了结果。' })]])
+      .mockResolvedValue([{ affectedRows: 1 }]);
+    const input = { affectedDates: [], checked: 0, changed: 0, skipped: 0 };
+    const result = await reconcileChatgptActivity(user, input);
+    expect(result.journals).toMatchObject([{ date: '2026-09-04' }]);
+    expect(query.mock.calls[0][0]).toContain('activity_source_dates');
+    expect(queueQuery.mock.calls.some(([sql]) => /SET needs_journal = 0/.test(sql))).toBe(true);
+    expect(tx.commit).toHaveBeenCalledOnce();
+    const queued = invalidate.mock.calls.find(([sql]) => /INSERT INTO weekly_review_snapshots/.test(sql));
+    expect(queued?.[1]).toEqual([user.id, '2026-09-07', '2026-08-31', '2026-09-06']);
+    expect((await reconcileChatgptActivity(user, input)).journals).toEqual([]);
+  });
+
+  it('does not call a model or rewrite snapshots on a duplicate completed delivery', async () => {
+    queueQuery.mockResolvedValueOnce([[]]).mockResolvedValueOnce([[{ revision: 'done', needs_journal: 0 }]]);
+    query.mockResolvedValue([[]]);
+    await reconcileChatgptActivity(user, { affectedDates: ['2026-09-04'], checked: 0, changed: 0, skipped: 0 });
+    expect(query.mock.calls.some(([sql]) => sql.includes('activity_source_dates'))).toBe(false);
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(generateCurrentWeeklyReviewSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('rolls back a failed journal write without acknowledging the queued revision', async () => {
+    const pending = [[{ date_key: '2026-09-04', revision: 'queued', needs_journal: 1 }]];
+    queueQuery.mockResolvedValue(pending);
+    query.mockResolvedValueOnce([[]]).mockRejectedValueOnce(new Error('journal delete interrupted'));
+    await expect(reconcileChatgptActivity(user, { affectedDates: [], checked: 0, changed: 0, skipped: 0 })).rejects.toThrow('journal delete interrupted');
+    expect(tx.rollback).toHaveBeenCalledOnce();
+    expect(queueQuery.mock.calls.some(([sql]) => /SET needs_journal = 0/.test(sql))).toBe(false);
+  });
+
+  it('discards a model result if a source changed while the job was running', async () => {
+    const pending = [[{ date_key: '2026-09-04', revision: 'before', needs_journal: 1 }]];
+    queueQuery.mockResolvedValueOnce(pending).mockResolvedValueOnce(pending)
+      .mockResolvedValueOnce([[{ revision: 'after', needs_journal: 1 }]]);
+    query.mockResolvedValueOnce([[sourceRow({ id: 2, source_id: 11, date: '2026-09-04', summary: '完成了研究资料整理并核对了结果。' })]])
+      .mockResolvedValue([{ affectedRows: 1 }]);
+    await reconcileChatgptActivity(user, { affectedDates: [], checked: 0, changed: 0, skipped: 0 });
+    expect(query.mock.calls.some(([sql]) => /INSERT INTO chatgpt_daily_journals/.test(sql))).toBe(false);
+    expect(queueQuery.mock.calls.some(([sql]) => /FOR UPDATE/.test(sql))).toBe(true);
+    expect(queueQuery.mock.calls.some(([sql]) => /SET needs_journal = 0/.test(sql))).toBe(false);
   });
 
   it('persists one derived journal for multiple same-day conversations without raw transcript fields', async () => {
@@ -274,7 +334,7 @@ describe('ChatGPT activity journal service', () => {
     const result = await recomposeHistoricalDailyJournals(user, { tryModel: false });
     expect(result.upgraded).toBeGreaterThanOrEqual(1);
     const dates = query.mock.calls
-      .filter(([sql, values]) => /INSERT INTO chatgpt_daily_journals/i.test(String(sql)))
+      .filter(([sql]) => /INSERT INTO chatgpt_daily_journals/i.test(String(sql)))
       .map(([, values]) => values?.[1]);
     expect(dates).toContain('2026-09-02');
   });
@@ -337,4 +397,17 @@ describe('chatgptConnectionDisplayState', () => {
       status: 'connected', viaDesktop: true, journalCount: 12, checked: 40,
     })).toBe('ready');
   });
+});
+
+it('returns an unreadable library status to mobile without overwriting the last successful counters or timestamp', async () => {
+  const { reportChatgptActivityProgress } = await import('./service');
+  query.mockReset();
+  query.mockResolvedValueOnce([{ affectedRows: 1 }]).mockResolvedValueOnce([[{
+    sync_state: 'unavailable', connection_status: 'unavailable', checked_count: 42,
+    changed_count: 12, skipped_count: 30, last_synced_at: '2026-09-01T21:00:00Z',
+  }]]).mockResolvedValueOnce([[{ journal_count: 10 }]]);
+  const result = await reportChatgptActivityProgress(user, { syncState: 'unavailable' });
+  expect(result).toMatchObject({ syncState: 'unavailable', checked: 42, processed: 12, lastSyncedAt: '2026-09-01T21:00:00.000Z' });
+  const update = query.mock.calls[0][0].split('ON DUPLICATE KEY UPDATE').at(-1);
+  expect(update).not.toMatch(/last_synced_at|checked_count/);
 });

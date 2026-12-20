@@ -43,3 +43,11 @@ describe('buildReminderSchedules', () => {
     expect(item.id).toBe(100000 + 7);
   });
 });
+
+it('excludes completed todos, rolled calendar days and invalid wall-clock times', () => {
+  const todo = { type: 'todo' as const, id: 42, name: 'A', time: '20:30', scheduledDate: '2028-02-29' };
+  expect(buildReminderSchedules([
+    { ...todo, done: true }, { ...todo, scheduledDate: '2027-02-29' },
+    { ...todo, time: '99:99' }, { ...todo, time: '24:00' }, { ...todo, time: '20:60' },
+  ], new Date(2026, 1, 1))).toEqual([]);
+});

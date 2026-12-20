@@ -2,7 +2,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { canonicalHash } from '@plainlist/shared';
 
 const query = vi.fn();
-vi.mock('../../db/pool', () => ({ pool: { query: (...args: unknown[]) => query(...args) } }));
+const tx = { query, beginTransaction: vi.fn(), commit: vi.fn(), rollback: vi.fn(), release: vi.fn() };
+vi.mock('../../db/pool', () => ({ pool: { getConnection: async () => tx, query: (...args: unknown[]) => query(...args) } }));
+beforeEach(() => vi.clearAllMocks());
 
 import { appendActivityDigest, deleteActivitySource } from './service';
 
@@ -17,7 +19,7 @@ describe('activity digest ingestion', () => {
   beforeEach(() => query.mockReset());
 
   it('is idempotent for an unchanged explicit digest and does not duplicate facts', async () => {
-    query.mockResolvedValueOnce([[{ id: 44, content_hash: canonicalHash(digest) }]]);
+    query.mockResolvedValueOnce([[{ id: 44, schema_version: 'v2', status: 'active', content_hash: canonicalHash(digest) }]]);
 
     await expect(appendActivityDigest(user, digest)).resolves.toEqual({ sourceId: 44, factCount: 0, created: false, affectedDates: [] });
     expect(query).toHaveBeenCalledTimes(1);
@@ -114,4 +116,61 @@ describe('activity digest ingestion', () => {
     expect(factInserts[0]?.[1]).toContain('完成PlainList scheduler');
     expect(JSON.stringify(factInserts[0]?.[1])).not.toMatch(/stale lease 修复/);
   });
+});
+
+it('rolls back hash, partial facts and invalidation together so the same payload can be replayed', async () => {
+  query.mockReset().mockResolvedValueOnce([[]]).mockResolvedValueOnce([{ insertId: 81 }])
+    .mockResolvedValueOnce([{ affectedRows: 1 }]).mockRejectedValueOnce(new Error('second fact failed'));
+  await expect(appendActivityDigest(user, digest)).rejects.toThrow('second fact failed');
+  expect(tx.rollback).toHaveBeenCalledTimes(1);
+  expect(tx.commit).not.toHaveBeenCalled();
+  expect(tx.release).toHaveBeenCalledTimes(1);
+  query.mockResolvedValueOnce([[]]).mockResolvedValueOnce([{ insertId: 81 }]).mockResolvedValue([{ affectedRows: 1 }]);
+  await expect(appendActivityDigest(user, digest)).resolves.toMatchObject({ sourceId: 81, factCount: 4 });
+  expect(tx.commit).toHaveBeenCalledTimes(1);
+  expect(tx.release).toHaveBeenCalledTimes(2);
+});
+
+it('queues both old and new semantic-only dates and invalidates related caches before commit', async () => {
+  query.mockReset().mockResolvedValueOnce([[{ id: 51, content_hash: 'old', status: 'active' }]])
+    .mockResolvedValueOnce([[{ date_key: '2026-09-02' }]]).mockResolvedValue([{ affectedRows: 1 }]);
+  const payload = { ...digest, sourceType: 'chatgpt-local-sync', dailySemanticFacts: [
+    { topic: 'PlainList', status: 'progress', dateKey: '2026-09-03', summary: '继续推进过期租约重试测试。' },
+  ] };
+  const result = await appendActivityDigest(user, payload);
+  expect(result.affectedDates).toEqual(['2026-08-30', '2026-09-02', '2026-09-03']);
+  const queued = query.mock.calls.find(([sql]) => sql.includes('INSERT INTO activity_recompute_queue'));
+  expect(queued?.[1].flat(3)).toEqual(expect.arrayContaining(['2026-09-02', '2026-09-03']));
+  expect(query.mock.calls.some(([sql]) => sql.includes('UPDATE weekly_review_snapshots'))).toBe(true);
+  expect(tx.commit).toHaveBeenCalledOnce();
+});
+
+it('an unchanged replay exposes pending dates until reconciliation finishes', async () => {
+  const local = { ...digest, sourceType: 'chatgpt-local-sync' };
+  query.mockReset().mockResolvedValueOnce([[{ id: 44, status: 'active', content_hash: canonicalHash(local), schema_version: 'v2' }]])
+    .mockResolvedValueOnce([[{ date_key: '2026-08-30' }]]);
+  const result = await appendActivityDigest(user, local);
+  expect(result).toEqual({ sourceId: 44, factCount: 0, created: false, affectedDates: ['2026-08-30'] });
+  expect(query.mock.calls.every(([sql]) => /^\s*SELECT/.test(sql))).toBe(true);
+});
+
+it('does not revive a user-excluded day when the conversation changes later', async () => {
+  query.mockReset().mockResolvedValueOnce([[{ id: 55, content_hash: 'older', status: 'active', excluded_dates: ['2026-09-01'] }]])
+    .mockResolvedValueOnce([[]]).mockResolvedValue([{ affectedRows: 1 }]);
+  const result = await appendActivityDigest(user, { ...digest, sourceType: 'chatgpt-local-sync',
+    localFacts: ['2026-09-01', '2026-09-02'].map(dateKey => ({ dateKey, title: '重构', completed: false, category: 'engineering' })),
+    dailySemanticFacts: [{ topic: 'PlainList', status: 'completed', dateKey: '2026-09-01', summary: '完成了回归测试的准备工作。' }],
+  });
+  expect(result).toMatchObject({ factCount: 1, affectedDates: ['2026-09-02'] });
+  expect(query.mock.calls.filter(([sql]) => /INSERT INTO activity_facts/i.test(sql)).map(([, values]) => values[2])).toEqual(['2026-09-02']);
+});
+
+it('removing a local source invalidates journals, activity context, snapshots and settings for its old days', async () => {
+  query.mockReset().mockResolvedValueOnce([[{ date_key: '2026-09-04', source_type: 'chatgpt-local-sync' }]])
+    .mockResolvedValue([{ affectedRows: 1 }]);
+  await deleteActivitySource(user, { id: 44 });
+  for (const table of ['chatgpt_daily_journals', 'weekly_activity_intelligence', 'daily_activity_digests', 'weekly_review_snapshots', 'user_settings', 'activity_recompute_queue']) {
+    expect(query.mock.calls.some(([sql]) => sql.includes(table))).toBe(true);
+  }
+  expect(tx.commit).toHaveBeenCalledOnce();
 });

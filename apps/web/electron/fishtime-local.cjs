@@ -13,7 +13,10 @@ const { promisify } = require('node:util');
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_PORT = 18765;
-const TICK_MS = 1000;
+const LOCAL_CAPABILITIES = Object.freeze({
+  mode: 'local', whitelist: 'account', limits: 'display-minutes', aiReports: false, icons: false,
+});
+const TICK_MS = 3000;
 const FLUSH_MS = 10_000;
 
 /** Apps we never count (self + system chrome). */
@@ -71,28 +74,77 @@ async function getFrontmostApp() {
   return null;
 }
 
-function loadState(filePath) {
-  const empty = {
-    days: {},
-    whitelist: [],
-    limits: {},
-    aiConfig: { api_key: '', base_url: 'https://api.openai.com/v1', model: 'gpt-3.5-turbo' },
-  };
-  try {
-    if (!fs.existsSync(filePath)) return empty;
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return {
-      days: raw.days && typeof raw.days === 'object' ? raw.days : {},
-      whitelist: Array.isArray(raw.whitelist) ? raw.whitelist : [],
-      limits: raw.limits && typeof raw.limits === 'object' ? raw.limits : {},
-      aiConfig:
-        raw.aiConfig && typeof raw.aiConfig === 'object'
-          ? { ...empty.aiConfig, ...raw.aiConfig }
-          : empty.aiConfig,
-    };
-  } catch {
-    return empty;
+async function createUsageStore(dir, days) {
+  async function read(key) {
+    try {
+      const value = JSON.parse(await fs.promises.readFile(path.join(dir, key + '.json'), 'utf8'));
+      if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+      throw new Error('Invalid local FishTime data');
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      return {};
+    }
   }
+  const settings = await read('settings');
+  const state = {
+    days: Object.fromEntries(await Promise.all(days.map(async key => [key, await read(key)]))),
+    whitelist: Array.isArray(settings.whitelist) ? settings.whitelist : [],
+    limits: settings.limits || {},
+  };
+  const changed = new Set();
+  let writes = Promise.resolve();
+  function flush() {
+    writes = writes.catch(() => {}).then(async () => {
+      if (!changed.size) return;
+      await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+      for (const key of [...changed]) {
+        const file = path.join(dir, key + '.json');
+        changed.delete(key);
+        try {
+          const { whitelist, limits } = state;
+          const data = key === 'settings' ? { whitelist, limits } : state.days[key];
+          await fs.promises.writeFile(file + '.tmp', JSON.stringify(data), { mode: 0o600 });
+          await fs.promises.rename(file + '.tmp', file);
+        } catch (error) {
+          changed.add(key);
+          throw error;
+        }
+      }
+    });
+    return writes;
+  }
+  // Older embedded dashboards saved credentials that local mode could never
+  // use. Strip only this account's obsolete fields via the same atomic writer.
+  if (Object.hasOwn(settings, 'aiConfig')) {
+    changed.add('settings');
+    await flush();
+  }
+  return { state, flush, dirty: key => changed.add(key) };
+}
+
+function createSampler(sample, accept) {
+  let active = false;
+  let generation = 0;
+  let busy = false;
+  let previous;
+  return {
+    pause() { generation++; active = false; },
+    resume() { previous = Date.now(); active = true; },
+    async tick() {
+      if (busy || !active) return;
+      busy = true;
+      const revision = generation;
+      const now = Date.now();
+      const seconds = Math.min(TICK_MS / 1000, Math.max(0, Math.round((now - previous) / 1000)));
+      previous = now;
+      try {
+        const name = await sample();
+        if (active && generation === revision) accept(name, seconds);
+      } finally {
+        busy = false;
+      }
+    },
+  };
 }
 
 function contentType(filePath) {
@@ -117,7 +169,7 @@ function sendJson(res, status, body) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(data),
-    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Origin': 'null',
     'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
     'Cache-Control': 'no-store',
@@ -145,14 +197,12 @@ function readBody(req) {
 /**
  * @param {{ userDataPath: string, staticDir: string, port?: number }} opts
  */
-function startFishTimeLocal(opts) {
+async function startFishTimeLocal(opts) {
   const port = opts.port || DEFAULT_PORT;
-  const statePath = path.join(opts.userDataPath, 'fishtime-usage.json');
   const staticDir = opts.staticDir;
-  const state = loadState(statePath);
-
+  const { state, dirty, flush } = await createUsageStore(opts.userDataPath, weekKeys());
   let currentApp = null;
-  let dirty = false;
+  let stopped = false;
   let tickTimer = null;
   let flushTimer = null;
   let server = null;
@@ -164,30 +214,14 @@ function startFishTimeLocal(opts) {
     return state.days[day];
   }
 
-  function flush() {
-    if (!dirty) return;
-    try {
-      fs.mkdirSync(path.dirname(statePath), { recursive: true });
-      fs.writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
-      dirty = false;
-    } catch (e) {
-      console.error('[fishtime-local] flush failed:', e);
-    }
-  }
-
-  function addSecond(appName) {
-    if (!appName || IGNORE.has(appName)) return;
-    if (state.whitelist.includes(appName)) return;
-    const day = ensureDay(todayKey());
-    day[appName] = (day[appName] || 0) + 1;
-    dirty = true;
-  }
-
-  async function tick() {
-    const name = await getFrontmostApp();
+  const sampler = createSampler(getFrontmostApp, (name, seconds) => {
     currentApp = name;
-    if (name) addSecond(name);
-  }
+    if (!name || !seconds || IGNORE.has(name) || state.whitelist.includes(name)) return;
+    const key = todayKey();
+    const day = ensureDay(key);
+    day[name] = (Number(day[name]) || 0) + seconds;
+    dirty(key);
+  });
 
   function usageList(dayMap) {
     return Object.entries(dayMap || {})
@@ -212,7 +246,7 @@ function startFishTimeLocal(opts) {
 
     if (method === 'OPTIONS') {
       res.writeHead(204, {
-        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Origin': 'null',
         'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type',
       });
@@ -224,6 +258,7 @@ function startFishTimeLocal(opts) {
       sendJson(res, 200, {
         current_app: [currentApp, null, null],
         configured: true,
+        capabilities: LOCAL_CAPABILITIES,
       });
       return;
     }
@@ -261,11 +296,12 @@ function startFishTimeLocal(opts) {
 
     if (urlPath === '/api/whitelist' && method === 'POST') {
       const body = await readBody(req);
+      if (stopped) return;
       const item = body.item;
       if (item && !state.whitelist.includes(item)) {
         state.whitelist.push(item);
-        dirty = true;
-        flush();
+        dirty('settings');
+        await flush();
       }
       sendJson(res, 200, state.whitelist);
       return;
@@ -273,10 +309,11 @@ function startFishTimeLocal(opts) {
 
     if (urlPath === '/api/whitelist' && method === 'DELETE') {
       const body = await readBody(req);
+      if (stopped) return;
       const item = body.item;
       state.whitelist = state.whitelist.filter((x) => x !== item);
-      dirty = true;
-      flush();
+      dirty('settings');
+      await flush();
       sendJson(res, 200, state.whitelist);
       return;
     }
@@ -288,31 +325,11 @@ function startFishTimeLocal(opts) {
 
     if (urlPath === '/api/limits' && method === 'POST') {
       const body = await readBody(req);
+      if (stopped) return;
       state.limits = body && typeof body === 'object' ? body : {};
-      dirty = true;
-      flush();
+      dirty('settings');
+      await flush();
       sendJson(res, 200, state.limits);
-      return;
-    }
-
-    if (urlPath === '/api/ai-config' && method === 'GET') {
-      sendJson(res, 200, state.aiConfig);
-      return;
-    }
-
-    if (urlPath === '/api/ai-config' && method === 'POST') {
-      const body = await readBody(req);
-      state.aiConfig = { ...state.aiConfig, ...body };
-      dirty = true;
-      flush();
-      sendJson(res, 200, state.aiConfig);
-      return;
-    }
-
-    if (urlPath === '/api/report/ai' && method === 'POST') {
-      sendJson(res, 200, {
-        error: '本机监测模式暂不支持 AI 锐评（无需 WakaTime）。',
-      });
       return;
     }
 
@@ -348,6 +365,13 @@ function startFishTimeLocal(opts) {
   server = http.createServer(async (req, res) => {
     try {
       const u = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+      if (stopped || req.headers.host !== u.host ||
+          (req.headers.origin && req.headers.origin !== u.origin &&
+            !(req.headers.origin === 'null' && req.method === 'GET' && u.pathname === '/api/status'))) {
+        res.writeHead(403);
+        res.end();
+        return;
+      }
       if (u.pathname.startsWith('/api/')) {
         await handleApi(req, res, u.pathname);
         return;
@@ -364,28 +388,35 @@ function startFishTimeLocal(opts) {
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => {
-      tickTimer = setInterval(() => {
-        tick().catch((e) => console.error('[fishtime-local] tick:', e));
-      }, TICK_MS);
-      flushTimer = setInterval(flush, FLUSH_MS);
-      // prime immediately
-      tick().catch(() => {});
-      console.log(`[fishtime-local] listening on ${baseUrl}`);
+      const save = () => flush().catch(() => console.error('[fishtime] unable to save usage'));
+      const pause = () => {
+        sampler.pause();
+        currentApp = null;
+        clearInterval(tickTimer);
+        clearInterval(flushTimer);
+        tickTimer = flushTimer = null;
+        void save();
+      };
       resolve({
-        port,
-        baseUrl,
-        stop() {
-          flush();
-          if (tickTimer) clearInterval(tickTimer);
-          if (flushTimer) clearInterval(flushTimer);
-          return new Promise((resStop) => {
-            if (!server) return resStop();
-            server.close(() => resStop());
+        port, baseUrl, pause,
+        resume() {
+          if (tickTimer || stopped) return;
+          sampler.resume();
+          tickTimer = setInterval(() => sampler.tick().catch(() => {}), TICK_MS);
+          flushTimer = setInterval(save, FLUSH_MS);
+        },
+        async stop() {
+          stopped = true;
+          pause();
+          await new Promise(done => {
+            server.close(done);
+            server.closeAllConnections?.();
           });
+          await flush();
         },
       });
     });
   });
 }
 
-module.exports = { startFishTimeLocal, DEFAULT_PORT };
+module.exports = { LOCAL_CAPABILITIES, startFishTimeLocal, DEFAULT_PORT, createUsageStore, createSampler };

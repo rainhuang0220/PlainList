@@ -1,6 +1,7 @@
 import {
   closedWeekReviewAsOf,
   closedWeekStartsThrough,
+  isPlanVisibleOnDate,
   createReviewClock,
   DEFAULT_HISTORICAL_START_DATE,
   reviewWindowFor,
@@ -36,7 +37,7 @@ import {
 } from './weeklySummaryCore';
 import {
   buildWeeklyReviewPage,
-  mergeClosedWeeklyHistory,
+  completeClosedHistory,
   recoverClosedWeekSection,
   sectionFromSnapshot,
   type ClosedHistoryWeek,
@@ -54,11 +55,12 @@ interface PlanRow {
   time: string;
   sort_order: number;
   scheduled_date?: string | Date | null;
+  stopped_from?: string | Date | null;
   visible_from?: string | Date | null;
 }
 
 const PLAN_SELECT = `
-  SELECT p.id, p.type, p.name, p.description, p.duration_minutes, p.time, p.sort_order, p.scheduled_date,
+  SELECT p.id, p.type, p.name, p.description, p.duration_minutes, p.time, p.sort_order, p.scheduled_date, p.stopped_from,
          DATE_FORMAT(LEAST(DATE(p.created_at), COALESCE(MIN(c.check_date), DATE(p.created_at))), '%Y-%m-%d') AS visible_from
   FROM plans p LEFT JOIN checks c ON c.plan_id = p.id
 `;
@@ -80,12 +82,13 @@ function mapPlan(row: PlanRow): PlanRecord {
     time: row.time,
     sortOrder: row.sort_order,
     scheduledDate: row.type === 'todo' ? localDateKey(row.scheduled_date) : null,
+    stoppedFrom: localDateKey(row.stopped_from),
     visibleFrom: localDateKey(row.visible_from),
   };
 }
 
 async function loadPlans(userId: number): Promise<PlanRecord[]> {
-  const [rows] = await pool.query(`${PLAN_SELECT} WHERE p.user_id = ? GROUP BY p.id ORDER BY p.time, p.sort_order`, [userId]);
+  const [rows] = await pool.query(`${PLAN_SELECT} WHERE p.user_id = ? AND p.deleted_at IS NULL GROUP BY p.id ORDER BY p.time, p.sort_order`, [userId]);
   return Array.isArray(rows) ? rows.map((row) => mapPlan(row as PlanRow)) : [];
 }
 
@@ -175,7 +178,7 @@ async function reviewSourceCount(userId: number, windowStart: string, windowEnd:
         WHERE user_id = ? AND review_date BETWEEN ? AND ? AND TRIM(content) <> '')
        +
        (SELECT COUNT(*) FROM checks c INNER JOIN plans p ON p.id = c.plan_id
-       WHERE p.user_id = ? AND c.check_date BETWEEN ? AND ? AND c.done = 1)
+       WHERE p.user_id = ? AND p.deleted_at IS NULL AND c.check_date BETWEEN ? AND ? AND c.done = 1 AND (p.stopped_from IS NULL OR c.check_date < p.stopped_from))
        +
        (SELECT COUNT(*) FROM chatgpt_daily_journals
         WHERE user_id = ? AND source_type = 'chatgpt-local-sync' AND status IN ('ready', 'final')
@@ -280,7 +283,7 @@ export async function generateCurrentWeeklyReviewSnapshot(user: AuthenticatedUse
   let forceCurrent = false;
   if (!page.isMonday) {
     const existing = await coordinator.read(user.id, asOf);
-    if (existing && isStaleCurrentWeekSnapshot(existing)) {
+    if (existing?.status === 'ready' && isStaleCurrentWeekSnapshot(existing)) {
       await repository.markDirty(user.id, asOf);
       forceCurrent = true;
     }
@@ -330,13 +333,19 @@ function publicHost(baseUrl: string | null | undefined): string | null {
 }
 
 async function loadRuntime(userId: number): Promise<WeeklyReviewRuntime> {
-  const config = await resolveAiConfigForUser(userId);
+  const [config, [rows]] = await Promise.all([
+    resolveAiConfigForUser(userId),
+    pool.query(`SELECT composition_mode FROM chatgpt_daily_journals
+        WHERE user_id = ? AND source_type = 'chatgpt-local-sync' AND status IN ('ready','final')
+        ORDER BY generated_at DESC, journal_date DESC LIMIT 1`, [userId]),
+  ]);
+  const last = (rows as Array<{ composition_mode: WeeklyReviewRuntime['activityMethod'] }>)[0];
   return {
     weeklyProvider: config?.provider ?? null,
     weeklyModel: config?.model ?? null,
     weeklySource: config?.source ?? 'none',
     weeklyHost: publicHost(config?.baseUrl),
-    activityMethod: 'deterministic_local',
+    activityMethod: last?.composition_mode ?? 'unknown',
   };
 }
 
@@ -364,7 +373,7 @@ async function loadCurrentPlans(user: AuthenticatedUser, weekStart: string, week
     listChecks(user, { from: weekStart, to: weekEnd }),
   ]);
   return plans
-    .filter((plan) => plan.type === 'todo' && plan.scheduledDate && plan.scheduledDate >= weekStart && plan.scheduledDate <= weekEnd)
+    .filter((plan) => plan.type === 'todo' && plan.scheduledDate && plan.scheduledDate >= weekStart && plan.scheduledDate <= weekEnd && isPlanVisibleOnDate(plan, plan.scheduledDate))
     .filter((plan) => !checks[String(plan.id)]?.[plan.scheduledDate ?? '']?.done)
     .slice(0, 8)
     .map((plan) => ({ kind: 'task' as const, text: plan.name }));
@@ -376,7 +385,7 @@ async function hasAnyReviewHistory(userId: number): Promise<boolean> {
        (SELECT COUNT(*) FROM weekly_review_snapshots WHERE user_id = ? AND status = 'ready')
        + (SELECT COUNT(*) FROM chatgpt_daily_journals WHERE user_id = ? AND status IN ('ready', 'final'))
        + (SELECT COUNT(*) FROM daily_reviews WHERE user_id = ? AND TRIM(content) <> '')
-       + (SELECT COUNT(*) FROM checks c INNER JOIN plans p ON p.id = c.plan_id WHERE p.user_id = ? AND c.done = 1)
+       + (SELECT COUNT(*) FROM checks c INNER JOIN plans p ON p.id = c.plan_id WHERE p.user_id = ? AND p.deleted_at IS NULL AND c.done = 1 AND (p.stopped_from IS NULL OR c.check_date < p.stopped_from))
        AS history_count`,
     [userId, userId, userId, userId],
   );
@@ -564,13 +573,13 @@ export async function listClosedWeeklyHistory(user: AuthenticatedUser, limit = 2
     pool.query(
       `SELECT review_date FROM daily_reviews
        WHERE user_id = ? AND TRIM(content) <> '' AND review_date >= ?
-       ORDER BY review_date DESC LIMIT 400`,
-      [user.id, DEFAULT_HISTORICAL_START_DATE],
+       ORDER BY review_date DESC LIMIT ?`,
+      [user.id, DEFAULT_HISTORICAL_START_DATE, (limit + 1) * 7],
     ),
     pool.query(
       `SELECT key_name, value FROM user_settings
-       WHERE user_id = ? AND key_name LIKE 'weekly_ai_summary:%'`,
-      [user.id],
+       WHERE user_id = ? AND key_name LIKE 'weekly_ai_summary:%' ORDER BY key_name DESC LIMIT ?`,
+      [user.id, limit + 1],
     ),
   ]);
 
@@ -606,19 +615,15 @@ export async function listClosedWeeklyHistory(user: AuthenticatedUser, limit = 2
   const diaryDates = (Array.isArray(diaryRows[0]) ? diaryRows[0] : [])
     .map((row) => localDateKey((row as { review_date: string }).review_date))
     .filter((date): date is string => Boolean(date));
-  const fromDiaries: ClosedHistoryWeek[] = [];
-  for (const group of groupDatesByClosedWeek(diaryDates)) {
-    const composed = await composeWeekSection(user, group.weekStart, group.weekEnd);
-    if (composed) fromDiaries.push(historyWeekFromSection(composed));
-  }
-
-  const weekly = mergeClosedWeeklyHistory({
+  const weekly = await completeClosedHistory({
     asOf,
     historicalStart: DEFAULT_HISTORICAL_START_DATE,
     limit,
     snapshots: snapshotWeeks,
     cached: cachedWeeks,
-    fromDiaries,
+  }, groupDatesByClosedWeek(diaryDates), async group => {
+    const composed = await composeWeekSection(user, group.weekStart, group.weekEnd);
+    return composed ? historyWeekFromSection(composed) : null;
   });
 
   return { weekly };
@@ -640,7 +645,7 @@ async function backfillClosedWeeklyReviews(user: AuthenticatedUser): Promise<Rev
     if (existing?.status === 'ready' && existing.content) continue;
     const availability = await currentReviewAvailability(user, weekStart, weekEnd);
     if (availability === 'no_data') continue;
-    if (existing?.status === 'error') await repository.markDirty(user.id, closeAsOf);
+    if ((existing?.attemptCount ?? 0) >= 2) continue;
     last = await generateWindowIfPossible(user, closeAsOf) ?? last;
   }
   return last;
@@ -658,7 +663,10 @@ export async function catchUpWeeklyReviewSnapshots(): Promise<boolean> {
     };
     try {
       const current = await generateCurrentWeeklyReviewSnapshot(user);
-      if (current?.status === 'error') shouldRetry = true;
+      if (current?.status === 'error') {
+        const failed = await repository.find(user.id, current.reviewAsOfDate ?? clock.currentDateKey());
+        if ((failed?.attemptCount ?? 0) < 2) shouldRetry = true;
+      }
       const closed = await backfillClosedWeeklyReviews(user);
       if (closed?.status === 'error' && (closed.attemptCount ?? 0) < 2) shouldRetry = true;
     } catch (error) {
@@ -672,19 +680,32 @@ export async function catchUpWeeklyReviewSnapshots(): Promise<boolean> {
 export async function recoverExpiredWeeklyReviewSnapshots(): Promise<void> {
   await repository.expireExhaustedLeases();
   const [rows] = await pool.query(
-    `SELECT u.id, u.username, u.is_admin
+    `SELECT u.id, u.username, u.is_admin, s.review_as_of_date
      FROM weekly_review_snapshots s
      INNER JOIN users u ON u.id = s.user_id
-     WHERE s.status = 'generating'
-       AND s.lease_expires_at <= UTC_TIMESTAMP()
-       AND s.attempt_count < 2`,
+     WHERE ((s.status = 'generating' AND s.lease_expires_at <= UTC_TIMESTAMP())
+        OR (s.status = 'pending' AND s.error_message = 'source_changed'))
+       AND s.attempt_count < 2
+       AND NOT EXISTS (SELECT 1 FROM activity_recompute_queue q
+         WHERE q.user_id = s.user_id AND q.needs_journal = 1
+           AND q.date_key BETWEEN s.window_start_date AND s.window_end_date)
+     ORDER BY s.review_as_of_date LIMIT 100`,
   );
   if (!Array.isArray(rows)) return;
-  await Promise.all(rows.map((row) => generateCurrentWeeklyReviewSnapshot({
-    id: Number((row as { id: number }).id),
-    username: String((row as { username: string }).username),
-    isAdmin: Boolean((row as { is_admin: number }).is_admin),
-  })));
+  for (const row of rows as Array<{ id: number; username: string; is_admin: number; review_as_of_date: string | Date }>) {
+    const asOf = localDateKey(row.review_as_of_date);
+    if (!asOf) continue;
+    const user = { id: Number(row.id), username: row.username, isAdmin: Boolean(row.is_admin) };
+    const result = await generateWindowIfPossible(user, asOf);
+    if (!result) {
+      // An empty window after deletion has nothing to regenerate.
+      await pool.query(`UPDATE weekly_review_snapshots
+          SET status = 'pending', error_message = NULL, claim_token = NULL, lease_expires_at = NULL
+          WHERE user_id = ? AND review_as_of_date = ?
+            AND ((status = 'pending' AND error_message = 'source_changed')
+              OR (status = 'generating' AND lease_expires_at <= UTC_TIMESTAMP()))`, [user.id, asOf]);
+    }
+  }
 }
 
 interface WeeklyReviewSchedulerDeps {

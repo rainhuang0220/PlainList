@@ -74,3 +74,13 @@ describe('weekly review presentation', () => {
     expect(result).toEqual({ status: 'unavailable', summary: null, message: '尚未配置回顾模型' });
   });
 });
+
+it.each([
+  ['no_provider', '尚未配置回顾模型'],
+  ['no_data', '还没有可回顾的记录'],
+  ['pending', '本期回顾正在更新'],
+  ['generating', '本期回顾正在更新'],
+  ['error', '本期回顾暂不可用'],
+] as const)('handles status %s without a separate notice', (status, message) => {
+  expect(presentWeeklyReview({ ...base, status }, t).message).toEqual(message);
+});
